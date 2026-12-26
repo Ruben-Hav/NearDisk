@@ -171,6 +171,7 @@ fn run() -> Result<()> {
             next_status = Instant::now();
         }
         if Instant::now() >= next_status {
+            let counting = Instant::now();
             let mut status = running.as_ref().map(Running::status).unwrap_or_default();
             if running.is_none() {
                 status.state = match (problem.is_empty(), loaded) {
@@ -181,9 +182,8 @@ fn run() -> Result<()> {
             }
             status.message.clone_from(&problem);
             status.updated = seconds();
-            // Counting takes a little work, so slow down once everything is indexed.
-            let busy = status.remaining > 0 || status.state == State::Connecting;
-            next_status = Instant::now() + Duration::from_secs(if busy { 2 } else { 5 });
+            // Counting a large share takes some work, so do that less often.
+            next_status = Instant::now() + (counting.elapsed() * 50).max(Duration::from_secs(2));
             if let Err(error) = status.save() {
                 log(&format!("save status: {error:#}"));
             }

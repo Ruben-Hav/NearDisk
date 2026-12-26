@@ -25,6 +25,10 @@ const WORKERS: usize = 8;
 /// Threads that may read ahead through the share, leaving room for what the user opens.
 const CRAWLERS: usize = 6;
 const CRAWLERS_WHILE_BUSY: usize = 1;
+/// Opened folders are checked by two threads, and only the last few of them. Otherwise a program
+/// that walks the whole drive would make the NAS list everything again.
+const CHECKERS: usize = 2;
+const MAX_CHECKS: usize = 32;
 /// A folder that is opened again within this time is not checked again (ms).
 const RECHECK_AFTER: i64 = 10_000;
 /// Every folder is re-read at least this often (ms).
@@ -43,17 +47,18 @@ pub struct Note {
     pub directory: bool,
 }
 
-/// A folder to read at a set time.
+/// Why and when to read a folder soon.
 struct Soon {
     due: Instant,
-    folder: i64,
+    /// Someone opened it. If not, the NAS reported a change.
+    visit: bool,
     /// Read it again after [`CONFIRM_AFTER`].
     confirm: bool,
 }
 
 #[derive(Default)]
 struct Queue {
-    soon: Vec<Soon>,
+    soon: HashMap<i64, Soon>,
     /// Folders to read when there is nothing better to do.
     later: VecDeque<i64>,
     /// `later` holds folders that were read before, so there is no hurry.
@@ -63,6 +68,14 @@ struct Queue {
     failed: HashMap<i64, Instant>,
     /// When to look for more background work.
     refill: Option<Instant>,
+}
+
+impl Queue {
+    fn ready(&self, visit: bool, time: Instant) -> impl Iterator<Item = (&i64, &Soon)> {
+        self.soon.iter().filter(move |(id, soon)| {
+            soon.visit == visit && soon.due <= time && !self.busy.contains(id)
+        })
+    }
 }
 
 pub struct Engine {
@@ -179,26 +192,32 @@ impl Engine {
 
     fn recheck(&self, folder: &Entry) {
         if now() - folder.listed > RECHECK_AFTER {
-            self.read_soon(folder.id, Duration::ZERO);
+            self.queue_read(folder.id, Duration::ZERO, true, false);
         }
     }
 
+    /// Reads a folder again because the index turned out to be wrong about it.
     pub fn read_soon(&self, folder: i64, delay: Duration) {
-        self.queue_read(folder, delay, false);
+        self.queue_read(folder, delay, false, false);
     }
 
-    fn queue_read(&self, folder: i64, delay: Duration, confirm: bool) {
+    fn queue_read(&self, folder: i64, delay: Duration, visit: bool, confirm: bool) {
         let due = Instant::now() + delay;
         let mut queue = self.queue.lock().unwrap();
-        if let Some(soon) = queue.soon.iter_mut().find(|s| s.folder == folder) {
-            soon.due = soon.due.min(due);
-            soon.confirm |= confirm;
-        } else {
-            queue.soon.push(Soon {
-                due,
-                folder,
-                confirm,
-            });
+        let soon = queue.soon.entry(folder).or_insert(Soon {
+            due,
+            visit,
+            confirm,
+        });
+        soon.due = soon.due.min(due);
+        soon.visit &= visit;
+        soon.confirm |= confirm;
+        if visit {
+            let visits = || queue.soon.iter().filter(|(_, s)| s.visit);
+            if visits().count() > MAX_CHECKS {
+                let oldest = visits().min_by_key(|(_, s)| s.due).map(|(id, _)| *id);
+                oldest.and_then(|id| queue.soon.remove(&id));
+            }
         }
         drop(queue);
         self.changed.notify_all();
@@ -313,15 +332,17 @@ impl Engine {
             let mut sleep = Duration::from_secs(1);
             if self.online() {
                 let time = Instant::now();
-                let ready = queue
-                    .soon
-                    .iter()
-                    .position(|s| s.due <= time && !queue.busy.contains(&s.folder));
-                if let Some(at) = ready {
-                    let soon = queue.soon.remove(at);
-                    return Some(Job::Soon(soon.folder, soon.confirm));
+                // The folder on screen now matters more than the ones opened before it.
+                let next = (number < CHECKERS)
+                    .then(|| queue.ready(true, time).max_by_key(|(_, soon)| soon.due))
+                    .flatten()
+                    .or_else(|| queue.ready(false, time).min_by_key(|(_, soon)| soon.due));
+                if let Some((&folder, soon)) = next {
+                    let confirm = soon.confirm;
+                    queue.soon.remove(&folder);
+                    return Some(Job::Soon(folder, confirm));
                 }
-                if let Some(due) = queue.soon.iter().map(|s| s.due).min() {
+                if let Some(due) = queue.soon.values().map(|s| s.due).min() {
                     sleep = sleep.min(due.saturating_duration_since(time));
                 }
                 if let Some(folder) = self.next_background(number, &mut queue) {
@@ -413,7 +434,7 @@ impl Engine {
             // Changes come in bursts; read a folder once for many of them.
             let recent = now() - entry.listed < 2000;
             let delay = Duration::from_millis(if recent { 1000 } else { 250 });
-            self.queue_read(folder, delay, true);
+            self.queue_read(folder, delay, false, true);
         }
     }
 
@@ -558,10 +579,24 @@ mod tests {
     fn urgent_reads_move_up_and_changes_are_confirmed() {
         let fixture = Fixture::new("queue");
         let engine = &fixture.engine;
-        engine.queue_read(ROOT, Duration::from_secs(60), true);
+        engine.queue_read(ROOT, Duration::from_secs(60), false, true);
         engine.read_soon(ROOT, Duration::ZERO);
         assert!(matches!(engine.next_job(0), Some(Job::Soon(ROOT, true))));
         assert!(engine.queue.lock().unwrap().soon.is_empty());
+
+        // Walking the drive keeps only the last few visits, but every reported change.
+        engine.queue_read(5, Duration::ZERO, false, true);
+        for folder in 10..1000 {
+            engine.queue_read(folder, Duration::ZERO, true, false);
+            thread::sleep(Duration::from_micros(1));
+        }
+        assert_eq!(engine.queue.lock().unwrap().soon.len(), MAX_CHECKS + 1);
+        let next = |number| match engine.next_job(number) {
+            Some(Job::Soon(folder, _)) => folder,
+            _ => 0,
+        };
+        assert_eq!(next(0), 999);
+        assert_eq!(next(CHECKERS), 5);
         fixture.finish();
     }
 

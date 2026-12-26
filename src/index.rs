@@ -70,6 +70,8 @@ pub struct Index {
     path: PathBuf,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    /// The last count, until something changes.
+    totals: Mutex<Option<Totals>>,
 }
 
 /// Windows ignores case in names. Folding per character keeps this stable.
@@ -134,6 +136,7 @@ impl Index {
             path: path.into(),
             writer: Mutex::new(db),
             readers: Mutex::default(),
+            totals: Mutex::default(),
         })
     }
 
@@ -233,6 +236,16 @@ impl Index {
     }
 
     pub fn totals(&self) -> Result<Totals> {
+        if let Some(totals) = *self.totals.lock().unwrap() {
+            return Ok(totals);
+        }
+        let totals = self.count()?;
+        // A change during the count is picked up by the next one.
+        *self.totals.lock().unwrap() = Some(totals);
+        Ok(totals)
+    }
+
+    fn count(&self) -> Result<Totals> {
         self.read(|db| {
             db.prepare_cached(
                 "SELECT count(*), total(attrs&16!=0), total(attrs&16 AND NOT attrs&1024 AND listed=0), total(size)
@@ -264,6 +277,14 @@ impl Index {
                 .map(|row| row.map(|e| (fold(&e.item.name), e)))
                 .collect::<rusqlite::Result<_>>()?
         };
+        let first: Option<bool> = tx
+            .prepare_cached("SELECT listed=0 FROM entries WHERE id=?1")?
+            .query_row([folder], |r| r.get(0))
+            .optional()?;
+        let Some(first) = first else {
+            // The folder disappeared while it was being read.
+            return Ok(vec![]);
+        };
         let mut changes = Vec::new();
         let mut changed = |name: String, action, attrs: u32| {
             changes.push(Change {
@@ -272,14 +293,8 @@ impl Index {
                 directory: attrs & DIRECTORY != 0,
             });
         };
-        if tx
-            .prepare_cached("UPDATE entries SET listed=?2 WHERE id=?1")?
-            .execute(params![folder, at])?
-            == 0
-        {
-            // The folder disappeared while it was being read.
-            return Ok(vec![]);
-        }
+        tx.prepare_cached("UPDATE entries SET listed=?2 WHERE id=?1")?
+            .execute(params![folder, at])?;
         {
             let mut insert = tx.prepare_cached(
                 "INSERT OR IGNORE INTO entries(parent,fold,name,attrs,size,created,accessed,written)
@@ -334,6 +349,9 @@ impl Index {
             }
         }
         tx.commit()?;
+        if first || !changes.is_empty() {
+            *self.totals.lock().unwrap() = None;
+        }
         Ok(changes)
     }
 

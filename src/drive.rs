@@ -16,7 +16,10 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY},
+    Foundation::{
+        STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
+        STATUS_MEDIA_WRITE_PROTECTED,
+    },
     Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
         FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
@@ -29,8 +32,8 @@ use windows_sys::Win32::{
 use winfsp::{
     FspError, U16CStr,
     filesystem::{
-        DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, VolumeInfo,
-        WideNameInfo,
+        DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor,
+        OpenFileInfo, VolumeInfo, WideNameInfo,
     },
     host::{FileSystemHost, FileSystemParams, VolumeParams},
     notify::{Notifier, NotifyInfo, NotifyingFileSystemContext},
@@ -58,6 +61,9 @@ pub struct Open {
     /// only to look at them.
     file: Mutex<Option<Arc<NasFile>>>,
 }
+
+/// The answer to every kind of write.
+const READ_ONLY: FspError = FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED);
 
 fn fail(error: io::Error) -> FspError {
     error.raw_os_error().map_or(
@@ -279,6 +285,84 @@ impl FileSystemContext for Drive {
         let entry = self.engine.find(&path).map_err(fail)?;
         describe(&entry, info.file_info_mut());
         info.set_name(&entry.item.name)
+    }
+
+    fn create(
+        &self,
+        _name: &U16CStr,
+        _create_options: u32,
+        _granted_access: u32,
+        _attributes: u32,
+        _security: Option<&[c_void]>,
+        _allocation_size: u64,
+        _extra: Option<&[u8]>,
+        _extra_is_reparse_point: bool,
+        _info: &mut OpenFileInfo,
+    ) -> FspResult<Open> {
+        Err(READ_ONLY)
+    }
+
+    fn overwrite(
+        &self,
+        _open: &Open,
+        _attributes: u32,
+        _replace_attributes: bool,
+        _allocation_size: u64,
+        _extra: Option<&[u8]>,
+        _info: &mut FileInfo,
+    ) -> FspResult<()> {
+        Err(READ_ONLY)
+    }
+
+    fn write(
+        &self,
+        _open: &Open,
+        _buffer: &[u8],
+        _offset: u64,
+        _to_end: bool,
+        _constrained: bool,
+        _info: &mut FileInfo,
+    ) -> FspResult<u32> {
+        Err(READ_ONLY)
+    }
+
+    fn rename(&self, _: &Open, _from: &U16CStr, _to: &U16CStr, _replace: bool) -> FspResult<()> {
+        Err(READ_ONLY)
+    }
+
+    fn set_basic_info(
+        &self,
+        _open: &Open,
+        _attributes: u32,
+        _created: u64,
+        _accessed: u64,
+        _written: u64,
+        _changed: u64,
+        _info: &mut FileInfo,
+    ) -> FspResult<()> {
+        Err(READ_ONLY)
+    }
+
+    fn set_delete(&self, _: &Open, _name: &U16CStr, _delete: bool) -> FspResult<()> {
+        Err(READ_ONLY)
+    }
+
+    fn set_file_size(
+        &self,
+        _open: &Open,
+        _size: u64,
+        _allocation: bool,
+        _info: &mut FileInfo,
+    ) -> FspResult<()> {
+        Err(READ_ONLY)
+    }
+
+    fn set_security(&self, _: &Open, _: u32, _: ModificationDescriptor) -> FspResult<()> {
+        Err(READ_ONLY)
+    }
+
+    fn flush(&self, _open: Option<&Open>, _info: &mut FileInfo) -> FspResult<()> {
+        Ok(())
     }
 }
 
