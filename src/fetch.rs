@@ -123,7 +123,7 @@ impl Source {
     }
 
     /// The blocks to read before anyone opens the file: all of a small one, or the start and the
-    /// end of a large one. `reach` is how much of the last one was read.
+    /// end of a large one. `reach` is how much of others like it was read.
     fn first_parts(&self, reach: f64) -> Vec<u32> {
         let blocks = self.blocks();
         if self.size() <= EARLY {
@@ -251,12 +251,27 @@ impl Kind {
     }
 }
 
-/// How much was read from the start of large files: of the last one, and the one before.
-#[derive(Clone, Copy, Default)]
-struct Reach {
-    file: i64,
-    now: f64,
-    before: f64,
+/// How much was read from the start of the last few large files, as a part of the whole.
+#[derive(Clone, Default)]
+struct Reach(VecDeque<(i64, f64)>);
+
+impl Reach {
+    fn learn(&mut self, file: i64, part: f64) {
+        if let Some((_, known)) = self.0.iter_mut().find(|(id, _)| *id == file) {
+            *known = known.max(part);
+            return;
+        }
+        self.0.push_back((file, part));
+        if self.0.len() > 8 {
+            self.0.pop_front();
+        }
+    }
+
+    /// What to expect of another file.
+    fn expect(&self, file: i64) -> Option<f64> {
+        let others = self.0.iter().filter(|(id, _)| *id != file);
+        others.map(|(_, part)| *part).reduce(f64::max)
+    }
 }
 
 /// The files of one folder being read one after another.
@@ -451,8 +466,12 @@ impl Fetcher {
                 let end = source.blocks() - 1;
                 self.request(source, end..=end, last);
             }
-            if size > EARLY && pattern.began_at_start() {
-                self.learn(source, end);
+            if size > EARLY
+                && pattern.began_at_start()
+                && let Some(stop) = self.learn(source, end)
+            {
+                // It probably stops there. If it goes on after all, start small again.
+                until = until.min(stop.max(end + 2 * end.saturating_sub(stop)));
             }
             let until = block(until.min(size) - 1).max(last);
             let from = pattern.ahead.max(first + 1);
@@ -577,19 +596,15 @@ impl Fetcher {
         self.for_readers.notify_all();
     }
 
-    /// Remembers how far a large file is read from its start.
-    fn learn(&self, source: &Source, end: u64) {
+    /// Remembers how far a large file is read from its start. Returns where programs stopped in
+    /// others like it.
+    fn learn(&self, source: &Source, end: u64) -> Option<u64> {
         let mut state = self.state.lock().unwrap();
-        let stream = state.streams.get_mut(&source.entry.parent);
-        let Some(reach) = stream.and_then(|s| s.kinds.get_mut(&Kind::of(&source.entry))) else {
-            return;
-        };
-        if reach.file != source.entry.id {
-            reach.file = source.entry.id;
-            reach.before = reach.now;
-            reach.now = 0.0;
-        }
-        reach.now = reach.now.max(end as f64 / source.size() as f64);
+        let stream = state.streams.get_mut(&source.entry.parent)?;
+        let reach = stream.kinds.get_mut(&Kind::of(&source.entry))?;
+        let (id, size) = (source.entry.id, source.size() as f64);
+        reach.learn(id, end as f64 / size);
+        reach.expect(id).map(|part| (part * size) as u64)
     }
 
     /// Gets the next files in a folder early when a program is going through it.
@@ -666,9 +681,9 @@ impl Fetcher {
                         looked += 1;
                         edge.name = crate::index::fold(&entry.item.name);
                         if is_next(&entry) {
-                            let reach = kinds[&Kind::of(&entry)];
+                            let reach = kinds[&Kind::of(&entry)].expect(entry.id);
                             let source = early(entry);
-                            let blocks = source.first_parts(reach.now.max(reach.before));
+                            let blocks = source.first_parts(reach.unwrap_or(0.0));
                             files += 1;
                             bytes += (blocks.len() * BLOCK) as u64;
                             found.push((source, blocks));
@@ -1334,6 +1349,10 @@ mod tests {
             parts.iter().all(|&block| fixture.has(&names[5], block))
         });
         assert!(!fixture.has(&names[5], 20), "nobody reads this");
+        assert!(
+            !fixture.has(&names[3], 15),
+            "nor this, as the ones before showed"
+        );
         assert!(!fixture.has("raw\\15.txt", 0), "nor this kind of file");
         for (i, name) in names.iter().enumerate() {
             assert!(fixture.read(name, 0, 40 * BLOCK) == contents(i as u64, 40 * BLOCK));

@@ -255,7 +255,9 @@ impl Nas {
 
     /// Opens a file for reading any part of it with [`NasFile::read_at`].
     pub fn open_buffered(&self, relative: &str) -> io::Result<NasFile> {
-        open(&self.path(relative), GENERIC_READ, FILE_FLAG_OVERLAPPED).map(NasFile)
+        // Without the second one, Windows reads ahead as well, and gets much more than is needed.
+        let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+        open(&self.path(relative), GENERIC_READ, flags).map(NasFile)
     }
 }
 
