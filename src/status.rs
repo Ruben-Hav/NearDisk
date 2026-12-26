@@ -1,0 +1,54 @@
+//! What the background app is doing, shared with the settings window as a file.
+
+use crate::config::data_dir;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// No settings yet.
+    #[default]
+    Setup,
+    /// Turned off by the user.
+    Off,
+    Connecting,
+    Ready,
+    /// The drive is there, but the NAS cannot be reached.
+    Offline,
+    Error,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    pub state: State,
+    pub message: String,
+    pub letter: Option<char>,
+    pub files: u64,
+    pub folders: u64,
+    /// Folders the index has not read yet.
+    pub remaining: u64,
+    pub bytes: u64,
+    pub total_space: u64,
+    pub free_space: u64,
+    /// Seconds since 1970. An old value means the background app is not running.
+    pub updated: u64,
+}
+
+fn path() -> PathBuf {
+    data_dir().join("status.json")
+}
+
+impl Status {
+    pub fn load() -> Option<Self> {
+        serde_json::from_slice(&fs::read(path()).ok()?).ok()
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        fs::create_dir_all(data_dir())?;
+        let temporary = path().with_extension("tmp");
+        fs::write(&temporary, serde_json::to_vec(self)?)?;
+        Ok(fs::rename(temporary, path())?)
+    }
+}

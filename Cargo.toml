@@ -1,0 +1,52 @@
+[package]
+name = "neardisk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+description = "Use a network share as a fast local drive on Windows"
+repository = "https://github.com/Ruben-Hav/NearDisk"
+publish = false
+default-run = "neardisk"
+
+[[bin]]
+name = "neardisk"
+path = "src/main.rs"
+
+[[bin]]
+name = "neardisk-settings"
+path = "src/bin/settings.rs"
+
+[dependencies]
+anyhow = "1.0"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+winfsp = "0.13.3"
+
+[dependencies.windows-sys]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+winfsp = { version = "0.13.3", default-features = false, features = ["delayload"] }
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

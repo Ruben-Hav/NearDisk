@@ -1,0 +1,520 @@
+//! The local index: every known file and folder on the share, in SQLite.
+//!
+//! Folders are answered from here, so browsing does not wait for the network.
+//! `listed` is when a folder was last read from the NAS; 0 means never.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const ROOT: i64 = 1;
+pub const DIRECTORY: u32 = 0x10;
+pub const REPARSE: u32 = 0x400;
+/// Raise this when the table layout changes; the index is then rebuilt.
+const SCHEMA: i64 = 1;
+const COLUMNS: &str = "id,parent,name,attrs,size,created,accessed,written,listed";
+
+/// A file or folder as the NAS reported it. Times are Windows FILETIMEs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub name: String,
+    pub attrs: u32,
+    pub size: u64,
+    pub created: u64,
+    pub accessed: u64,
+    pub written: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: i64,
+    pub parent: i64,
+    pub item: Item,
+    pub listed: i64,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.item.attrs & DIRECTORY != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub name: String,
+    pub action: Action,
+    pub directory: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub files: u64,
+    pub folders: u64,
+    pub unlisted: u64,
+    pub bytes: u64,
+}
+
+pub struct Index {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+}
+
+/// Windows ignores case in names. Folding per character keeps this stable.
+pub fn fold(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Milliseconds since 1970.
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn entry(row: &Row) -> rusqlite::Result<Entry> {
+    Ok(Entry {
+        id: row.get(0)?,
+        parent: row.get(1)?,
+        item: Item {
+            name: row.get(2)?,
+            attrs: row.get(3)?,
+            size: row.get::<_, i64>(4)? as u64,
+            created: row.get::<_, i64>(5)? as u64,
+            accessed: row.get::<_, i64>(6)? as u64,
+            written: row.get::<_, i64>(7)? as u64,
+        },
+        listed: row.get(8)?,
+    })
+}
+
+impl Index {
+    /// Opens the index for `share`, starting over if it belongs to another one.
+    pub fn open(path: &Path, share: &str) -> Result<Self> {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let db = Connection::open(path).context("open index")?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4096;
+             PRAGMA journal_size_limit=8388608;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
+        )?;
+        let key = format!("{SCHEMA}|{}", fold(share));
+        let known: Option<String> = db
+            .query_row("SELECT value FROM meta WHERE key='index'", [], |r| r.get(0))
+            .optional()?;
+        if known.as_deref() != Some(&key) {
+            db.execute_batch("DROP TABLE IF EXISTS entries; DELETE FROM meta;")?;
+        }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entries(
+               id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, fold TEXT NOT NULL, name TEXT NOT NULL,
+               attrs INTEGER NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,
+               accessed INTEGER NOT NULL, written INTEGER NOT NULL, listed INTEGER NOT NULL DEFAULT 0);
+             CREATE UNIQUE INDEX IF NOT EXISTS entries_lookup ON entries(parent, fold);
+             CREATE INDEX IF NOT EXISTS entries_age ON entries(listed) WHERE attrs & 16;
+             INSERT OR IGNORE INTO entries VALUES(1,0,'','',16,0,0,0,0,0);",
+        )?;
+        db.execute("INSERT OR REPLACE INTO meta VALUES('index',?1)", [key])?;
+        Ok(Self {
+            path: path.into(),
+            writer: Mutex::new(db),
+            readers: Mutex::default(),
+        })
+    }
+
+    fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let pooled = self.readers.lock().unwrap().pop();
+        let db = match pooled {
+            Some(db) => db,
+            None => {
+                let db = Connection::open_with_flags(
+                    &self.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                db.busy_timeout(Duration::from_secs(10))?;
+                db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=67108864;")?;
+                db
+            }
+        };
+        let result = query(&db);
+        self.readers.lock().unwrap().push(db);
+        Ok(result?)
+    }
+
+    pub fn by_id(&self, id: i64) -> Result<Option<Entry>> {
+        self.read(|db| {
+            db.prepare_cached(&format!("SELECT {COLUMNS} FROM entries WHERE id=?1"))?
+                .query_row([id], entry)
+                .optional()
+        })
+    }
+
+    pub fn child(&self, parent: i64, name: &str) -> Result<Option<Entry>> {
+        self.read(|db| {
+            db.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM entries WHERE parent=?1 AND fold=?2"
+            ))?
+            .query_row(params![parent, fold(name)], entry)
+            .optional()
+        })
+    }
+
+    /// Visits children in a stable order, after `marker` if given, until `visit` returns false.
+    /// Returns whether the end was reached.
+    pub fn children(
+        &self,
+        parent: i64,
+        marker: Option<&str>,
+        mut visit: impl FnMut(Entry) -> bool,
+    ) -> Result<bool> {
+        // No name is empty, so an empty marker starts at the first one.
+        let marker = marker.map(fold).unwrap_or_default();
+        self.read(|db| {
+            let mut query = db.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM entries WHERE parent=?1 AND fold>?2 ORDER BY fold"
+            ))?;
+            let mut rows = query.query(params![parent, marker])?;
+            while let Some(row) = rows.next()? {
+                if !visit(entry(row)?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// The path below the share, without a leading backslash. `None` if it is gone.
+    pub fn path_of(&self, id: i64) -> Result<Option<String>> {
+        self.read(|db| {
+            let mut query = db.prepare_cached("SELECT parent,name FROM entries WHERE id=?1")?;
+            let (mut id, mut parts) = (id, Vec::new());
+            while id != ROOT {
+                let row: Option<(i64, String)> = query
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                let Some((parent, name)) = row else {
+                    return Ok(None);
+                };
+                parts.push(name);
+                id = parent;
+            }
+            parts.reverse();
+            Ok(Some(parts.join("\\")))
+        })
+    }
+
+    /// Folders last read before `before`, oldest first. Links are only read when visited.
+    pub fn folders_older_than(&self, before: i64, limit: usize) -> Result<Vec<(i64, i64)>> {
+        self.read(|db| {
+            db.prepare_cached(
+                "SELECT id,listed FROM entries INDEXED BY entries_age
+                 WHERE attrs & 16 AND listed<?1 AND NOT attrs & 1024 ORDER BY listed LIMIT ?2",
+            )?
+            .query_map(params![before, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect()
+        })
+    }
+
+    pub fn totals(&self) -> Result<Totals> {
+        self.read(|db| {
+            db.prepare_cached(
+                "SELECT count(*), total(attrs&16!=0), total(attrs&16 AND NOT attrs&1024 AND listed=0), total(size)
+                 FROM entries WHERE id<>1",
+            )?
+            .query_row([], |r| {
+                let all: i64 = r.get(0)?;
+                let folders = r.get::<_, f64>(1)? as u64;
+                Ok(Totals {
+                    files: all as u64 - folders,
+                    folders,
+                    unlisted: r.get::<_, f64>(2)? as u64,
+                    bytes: r.get::<_, f64>(3)? as u64,
+                })
+            })
+        })
+    }
+
+    /// Replaces a folder's contents with a complete listing and returns what changed.
+    /// Never call this with a partial listing: anything missing from it is forgotten.
+    pub fn apply_listing(&self, folder: i64, items: Vec<Item>, at: i64) -> Result<Vec<Change>> {
+        let mut db = self.writer.lock().unwrap();
+        let tx = db.transaction()?;
+        let mut known: HashMap<String, Entry> = {
+            let mut query =
+                tx.prepare_cached(&format!("SELECT {COLUMNS} FROM entries WHERE parent=?1"))?;
+            query
+                .query_map([folder], entry)?
+                .map(|row| row.map(|e| (fold(&e.item.name), e)))
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut changes = Vec::new();
+        let mut changed = |name: String, action, attrs: u32| {
+            changes.push(Change {
+                name,
+                action,
+                directory: attrs & DIRECTORY != 0,
+            });
+        };
+        if tx
+            .prepare_cached("UPDATE entries SET listed=?2 WHERE id=?1")?
+            .execute(params![folder, at])?
+            == 0
+        {
+            // The folder disappeared while it was being read.
+            return Ok(vec![]);
+        }
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR IGNORE INTO entries(parent,fold,name,attrs,size,created,accessed,written)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
+            let mut update = tx.prepare_cached(
+                "UPDATE entries SET name=?2,attrs=?3,size=?4,created=?5,accessed=?6,written=?7 WHERE id=?1",
+            )?;
+            for item in items {
+                let key = fold(&item.name);
+                if let Some(old) = known.remove(&key) {
+                    if old.is_dir() == (item.attrs & DIRECTORY != 0) {
+                        let same = Item {
+                            accessed: old.item.accessed,
+                            ..item.clone()
+                        } == old.item;
+                        if !same {
+                            update.execute(params![
+                                old.id,
+                                item.name,
+                                item.attrs,
+                                item.size as i64,
+                                item.created as i64,
+                                item.accessed as i64,
+                                item.written as i64
+                            ])?;
+                            changed(item.name, Action::Modified, item.attrs);
+                        }
+                        continue;
+                    }
+                    forget(&tx, old.id)?;
+                    changed(old.item.name, Action::Removed, old.item.attrs);
+                }
+                // Two names that differ only in case cannot both exist on Windows: first wins.
+                let added = insert.execute(params![
+                    folder,
+                    key,
+                    item.name,
+                    item.attrs,
+                    item.size as i64,
+                    item.created as i64,
+                    item.accessed as i64,
+                    item.written as i64
+                ])?;
+                if added == 1 {
+                    changed(item.name, Action::Added, item.attrs);
+                }
+            }
+            for old in known.into_values() {
+                forget(&tx, old.id)?;
+                changed(old.item.name, Action::Removed, old.item.attrs);
+            }
+        }
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        self.read(|db| {
+            db.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .optional()
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.writer
+            .lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO meta VALUES(?1,?2)", [key, value])?;
+        Ok(())
+    }
+}
+
+/// Removes an entry and everything below it from the index.
+fn forget(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.prepare_cached(
+        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL
+           SELECT e.id FROM entries e JOIN tree t ON e.parent=t.id)
+         DELETE FROM entries WHERE id IN tree",
+    )?
+    .execute([id])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, attrs: u32, size: u64) -> Item {
+        Item {
+            name: name.into(),
+            attrs,
+            size,
+            created: 1,
+            accessed: 1,
+            written: 1,
+        }
+    }
+
+    fn index(name: &str) -> (PathBuf, Index) {
+        let folder = std::env::temp_dir().join(format!("neardisk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let index = Index::open(&folder.join("index.db"), r"\\nas\share").unwrap();
+        (folder, index)
+    }
+
+    fn names(index: &Index, folder: i64, marker: Option<&str>) -> Vec<String> {
+        let mut names = vec![];
+        index
+            .children(folder, marker, |e| {
+                names.push(e.item.name);
+                true
+            })
+            .unwrap();
+        names
+    }
+
+    #[test]
+    fn listings_report_only_real_changes() {
+        let (folder, index) = index("changes");
+        let first = vec![item("Photos", DIRECTORY, 0), item("a.txt", 0, 5)];
+        assert_eq!(
+            index.apply_listing(ROOT, first.clone(), 10).unwrap().len(),
+            2
+        );
+        assert!(index.apply_listing(ROOT, first, 20).unwrap().is_empty());
+
+        // A new access time alone is not a change.
+        let mut touched = item("a.txt", 0, 5);
+        touched.accessed = 99;
+        let photos = item("Photos", DIRECTORY, 0);
+        let changes = index.apply_listing(ROOT, vec![touched, photos.clone()], 30);
+        assert!(changes.unwrap().is_empty());
+
+        let changes = index
+            .apply_listing(ROOT, vec![item("A.txt", 0, 6), photos], 40)
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            (changes[0].name.as_str(), changes[0].action),
+            ("A.txt", Action::Modified)
+        );
+        assert_eq!(index.by_id(ROOT).unwrap().unwrap().listed, 40);
+        drop(index);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn removing_a_folder_forgets_everything_below_it() {
+        let (folder, index) = index("tree");
+        index
+            .apply_listing(ROOT, vec![item("One", DIRECTORY, 0)], 1)
+            .unwrap();
+        let one = index.child(ROOT, "ONE").unwrap().unwrap();
+        index
+            .apply_listing(one.id, vec![item("Two", DIRECTORY, 0)], 1)
+            .unwrap();
+        let two = index.child(one.id, "two").unwrap().unwrap();
+        index
+            .apply_listing(two.id, vec![item("deep.txt", 0, 7)], 1)
+            .unwrap();
+        let deep = index.child(two.id, "deep.txt").unwrap().unwrap();
+        assert_eq!(
+            index.path_of(deep.id).unwrap().unwrap(),
+            r"One\Two\deep.txt"
+        );
+        assert_eq!(
+            index.totals().unwrap(),
+            Totals {
+                files: 1,
+                folders: 2,
+                unlisted: 0,
+                bytes: 7
+            }
+        );
+
+        index.apply_listing(ROOT, vec![], 2).unwrap();
+        assert!(index.path_of(deep.id).unwrap().is_none());
+        assert_eq!(index.totals().unwrap(), Totals::default());
+        // A late listing of a folder that is gone must not bring it back.
+        assert!(
+            index
+                .apply_listing(two.id, vec![item("x", 0, 1)], 3)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(index.totals().unwrap(), Totals::default());
+        drop(index);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn enumeration_resumes_after_a_marker_and_ignores_case() {
+        let (folder, index) = index("order");
+        let items = ["b", "A", "c", "Émile", "ümlaut"]
+            .map(|n| item(n, 0, 0))
+            .to_vec();
+        index.apply_listing(ROOT, items, 1).unwrap();
+        let all = names(&index, ROOT, None);
+        assert_eq!(all, ["A", "b", "c", "Émile", "ümlaut"]);
+        for (i, name) in all.iter().enumerate() {
+            assert_eq!(
+                names(&index, ROOT, Some(&name.to_uppercase())),
+                all[i + 1..]
+            );
+        }
+        assert!(index.child(ROOT, "éMILE").unwrap().is_some());
+        // Names that differ only in case: the first one is kept.
+        let changes = index
+            .apply_listing(ROOT, vec![item("Same", 0, 1), item("same", 0, 2)], 2)
+            .unwrap();
+        assert_eq!(
+            changes.iter().filter(|c| c.action == Action::Added).count(),
+            1
+        );
+        assert_eq!(names(&index, ROOT, None), ["Same"]);
+        drop(index);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn another_share_starts_with_an_empty_index() {
+        let (folder, index) = index("share");
+        index.apply_listing(ROOT, vec![item("a", 0, 1)], 1).unwrap();
+        drop(index);
+        let path = folder.join("index.db");
+        let same = Index::open(&path, r"\\NAS\Share").unwrap();
+        assert_eq!(same.totals().unwrap().files, 1);
+        drop(same);
+        let other = Index::open(&path, r"\\nas\other").unwrap();
+        assert_eq!(other.totals().unwrap(), Totals::default());
+        assert_eq!(other.folders_older_than(1, 10).unwrap(), [(ROOT, 0)]);
+        drop(other);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}

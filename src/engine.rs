@@ -1,0 +1,543 @@
+//! Keeps the index in step with the NAS.
+//!
+//! Folders that someone opens come first. Behind that, a few threads read the rest of the
+//! share, and later re-read it slowly to catch changes the NAS did not report.
+
+use crate::{
+    index::{Action, Entry, Index, ROOT, now},
+    nas::{Nas, is_offline},
+    watch::{Event, watch},
+};
+use anyhow::Result;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// More than about eight requests at once made a NAS slower in testing, not faster.
+const WORKERS: usize = 8;
+/// Threads that may read ahead through the share, leaving room for what the user opens.
+const CRAWLERS: usize = 6;
+const CRAWLERS_WHILE_BUSY: usize = 1;
+/// A folder that is opened again within this time is not checked again (ms).
+const RECHECK_AFTER: i64 = 10_000;
+/// Every folder is re-read at least this often (ms).
+const RESCAN_AFTER: i64 = 6 * 3600 * 1000;
+const RETRY_AFTER: Duration = Duration::from_secs(600);
+const MAX_NOTES: usize = 10_000;
+
+/// A change to pass on to Windows, so open Explorer windows update.
+pub struct Note {
+    /// Path on the drive, starting with a backslash.
+    pub path: String,
+    pub action: Action,
+    pub directory: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Folders to read soon, with the time they are due.
+    soon: Vec<(Instant, i64)>,
+    /// Folders to read when there is nothing better to do.
+    later: VecDeque<i64>,
+    /// `later` holds folders that were read before, so there is no hurry.
+    rescanning: bool,
+    /// Folders being read right now.
+    busy: HashSet<i64>,
+    failed: HashMap<i64, Instant>,
+    /// When to look for more background work.
+    refill: Option<Instant>,
+}
+
+pub struct Engine {
+    pub index: Index,
+    pub nas: Nas,
+    queue: Mutex<Queue>,
+    /// Signals new work and finished folders.
+    changed: Condvar,
+    notes: Mutex<Vec<Note>>,
+    online: AtomicBool,
+    stop: AtomicBool,
+    last_use: AtomicI64,
+    /// Folders read before this moment may have missed changes.
+    verify_from: AtomicI64,
+}
+
+enum Job {
+    Soon(i64),
+    Crawl(i64),
+    Rescan(i64),
+}
+
+impl Engine {
+    pub fn new(index: Index, nas: Nas) -> Arc<Self> {
+        Arc::new(Self {
+            index,
+            nas,
+            queue: Mutex::default(),
+            changed: Condvar::new(),
+            notes: Mutex::default(),
+            online: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            last_use: AtomicI64::new(0),
+            verify_from: AtomicI64::new(now()),
+        })
+    }
+
+    pub fn start(self: &Arc<Self>) -> Vec<thread::JoinHandle<()>> {
+        let mut threads: Vec<_> = (0..WORKERS)
+            .map(|number| {
+                let engine = self.clone();
+                thread::spawn(move || engine.work(number))
+            })
+            .collect();
+        let engine = self.clone();
+        threads.push(thread::spawn(move || engine.watch()));
+        let engine = self.clone();
+        threads.push(thread::spawn(move || engine.monitor()));
+        threads
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Relaxed);
+        self.changed.notify_all();
+    }
+
+    pub fn online(&self) -> bool {
+        self.online.load(Relaxed)
+    }
+
+    pub fn has_notes(&self) -> bool {
+        !self.notes.lock().unwrap().is_empty()
+    }
+
+    pub fn take_notes(&self) -> Vec<Note> {
+        std::mem::take(&mut self.notes.lock().unwrap())
+    }
+
+    /// Finds an entry by its path on the drive, reading folders that are not indexed yet.
+    pub fn find(&self, path: &str) -> io::Result<Entry> {
+        self.last_use.store(now(), Relaxed);
+        let mut current = self.entry(ROOT)?;
+        let mut parts = path.split('\\').filter(|p| !p.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            let missing = if parts.peek().is_some() {
+                io::Error::from_raw_os_error(3) // path not found
+            } else {
+                io::Error::from_raw_os_error(2) // file not found
+            };
+            if !current.is_dir() {
+                return Err(missing);
+            }
+            let mut child = self.index.child(current.id, part).map_err(other)?;
+            if child.is_none() && current.listed == 0 {
+                self.read_folder(current.id)?;
+                child = self.index.child(current.id, part).map_err(other)?;
+            }
+            let Some(child) = child else {
+                self.recheck(&current);
+                return Err(missing);
+            };
+            current = child;
+        }
+        Ok(current)
+    }
+
+    fn entry(&self, id: i64) -> io::Result<Entry> {
+        self.index
+            .by_id(id)
+            .map_err(other)?
+            .ok_or_else(|| io::Error::from_raw_os_error(2))
+    }
+
+    /// Called when a folder is opened: answer from the index now, and check it in the background.
+    pub fn visit(&self, folder: &Entry) -> io::Result<()> {
+        self.last_use.store(now(), Relaxed);
+        // The caller's copy may be from before the folder was read.
+        if folder.listed == 0 && self.entry(folder.id)?.listed == 0 {
+            return self.read_folder(folder.id);
+        }
+        self.recheck(folder);
+        Ok(())
+    }
+
+    fn recheck(&self, folder: &Entry) {
+        if now() - folder.listed > RECHECK_AFTER {
+            self.read_soon(folder.id, Duration::ZERO);
+        }
+    }
+
+    pub fn read_soon(&self, folder: i64, delay: Duration) {
+        let mut queue = self.queue.lock().unwrap();
+        if !queue.soon.iter().any(|(_, id)| *id == folder) {
+            queue.soon.push((Instant::now() + delay, folder));
+            self.changed.notify_all();
+        }
+    }
+
+    /// Reads one folder from the NAS into the index. Waits if another thread is already on it.
+    fn read_folder(&self, folder: i64) -> io::Result<()> {
+        let mut queue = self.queue.lock().unwrap();
+        while queue.busy.contains(&folder) {
+            while queue.busy.contains(&folder) {
+                queue = self.changed.wait(queue).unwrap();
+            }
+            drop(queue);
+            if self.entry(folder)?.listed != 0 {
+                return Ok(());
+            }
+            queue = self.queue.lock().unwrap();
+        }
+        queue.busy.insert(folder);
+        drop(queue);
+        let result = self.read_now(folder);
+        let mut queue = self.queue.lock().unwrap();
+        queue.busy.remove(&folder);
+        match &result {
+            Ok(new_folders) => {
+                queue.failed.remove(&folder);
+                if *new_folders {
+                    queue.refill = None;
+                }
+            }
+            Err(error) if is_offline(error) => self.online.store(false, Relaxed),
+            Err(_) => {
+                queue.failed.insert(folder, Instant::now());
+            }
+        }
+        drop(queue);
+        self.changed.notify_all();
+        result.map(|_| ())
+    }
+
+    /// Returns whether new folders were found.
+    fn read_now(&self, folder: i64) -> io::Result<bool> {
+        if !self.online() {
+            return Err(io::Error::from_raw_os_error(1232)); // host unreachable
+        }
+        let gone = || io::Error::from_raw_os_error(3);
+        let path = self
+            .index
+            .path_of(folder)
+            .map_err(other)?
+            .ok_or_else(gone)?;
+        let before = self.entry(folder)?;
+        let started = now();
+        let items = match self.nas.list(&path) {
+            Ok(items) => items,
+            Err(error) => {
+                // Deleted on the NAS: reading the parent folder cleans it up here.
+                if matches!(error.raw_os_error(), Some(2 | 3)) && folder != ROOT {
+                    self.read_soon(before.parent, Duration::ZERO);
+                }
+                return Err(error);
+            }
+        };
+        let changes = self
+            .index
+            .apply_listing(folder, items, started)
+            .map_err(other)?;
+        let new_folders = changes
+            .iter()
+            .any(|c| c.directory && c.action == Action::Added);
+        // The first time, nobody can have an outdated view of this folder yet.
+        if before.listed != 0 && !changes.is_empty() {
+            let prefix = if path.is_empty() {
+                String::from("\\")
+            } else {
+                format!("\\{path}\\")
+            };
+            let mut notes = self.notes.lock().unwrap();
+            for change in changes {
+                if notes.len() < MAX_NOTES {
+                    notes.push(Note {
+                        path: format!("{prefix}{}", change.name),
+                        action: change.action,
+                        directory: change.directory,
+                    });
+                }
+            }
+        }
+        Ok(new_folders)
+    }
+
+    fn work(&self, number: usize) {
+        while let Some(job) = self.next_job(number) {
+            let (Job::Soon(folder) | Job::Crawl(folder) | Job::Rescan(folder)) = job;
+            let failed = self.read_folder(folder).is_err();
+            // Rescans are not urgent, and a failing NAS should not be hammered.
+            if failed || matches!(job, Job::Rescan(_)) {
+                self.pause(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn next_job(&self, number: usize) -> Option<Job> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if self.stop.load(Relaxed) {
+                return None;
+            }
+            let mut sleep = Duration::from_secs(1);
+            if self.online() {
+                let time = Instant::now();
+                let ready = queue
+                    .soon
+                    .iter()
+                    .position(|(due, id)| *due <= time && !queue.busy.contains(id));
+                if let Some(at) = ready {
+                    return Some(Job::Soon(queue.soon.remove(at).1));
+                }
+                if let Some(due) = queue.soon.iter().map(|(due, _)| *due).min() {
+                    sleep = sleep.min(due.saturating_duration_since(time));
+                }
+                if let Some(folder) = self.next_background(number, &mut queue) {
+                    return Some(if queue.rescanning {
+                        Job::Rescan(folder)
+                    } else {
+                        Job::Crawl(folder)
+                    });
+                }
+            }
+            sleep = sleep.max(Duration::from_millis(10));
+            queue = self.changed.wait_timeout(queue, sleep).unwrap().0;
+        }
+    }
+
+    fn next_background(&self, number: usize, queue: &mut Queue) -> Option<i64> {
+        let busy = now() - self.last_use.load(Relaxed) < 1500;
+        let limit = match (busy, queue.rescanning) {
+            (true, _) => CRAWLERS_WHILE_BUSY,
+            (false, true) => 2,
+            (false, false) => CRAWLERS,
+        };
+        if number >= limit {
+            return None;
+        }
+        if queue.later.is_empty() && queue.refill.is_none_or(|at| at <= Instant::now()) {
+            queue.failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
+            let stale = (now() - RESCAN_AFTER).max(self.verify_from.load(Relaxed));
+            let limit = 256 + queue.failed.len() + queue.busy.len();
+            let mut found = self
+                .index
+                .folders_older_than(stale, limit)
+                .unwrap_or_default();
+            found.retain(|(id, _)| !queue.failed.contains_key(id) && !queue.busy.contains(id));
+            // Finish the folders that were never read before going back to the others.
+            queue.rescanning = found.first().is_some_and(|(_, listed)| *listed != 0);
+            if !queue.rescanning {
+                found.retain(|(_, listed)| *listed == 0);
+            }
+            if found.is_empty() {
+                queue.refill = Some(Instant::now() + Duration::from_secs(5));
+            }
+            queue.later.extend(found.into_iter().map(|(id, _)| id));
+        }
+        while let Some(folder) = queue.later.pop_front() {
+            if !queue.busy.contains(&folder) {
+                return Some(folder);
+            }
+        }
+        None
+    }
+
+    fn pause(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while !self.stop.load(Relaxed) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100).min(time));
+        }
+    }
+
+    /// Listens for changes made by other devices.
+    fn watch(&self) {
+        while !self.stop.load(Relaxed) {
+            if self.online() {
+                // Anything read before the watch started may have changed unseen since. A NAS
+                // without notifications never gets here, and relies on the slow rescans.
+                let _ = watch(&self.nas.path(""), &self.stop, |event| match event {
+                    Event::Changed(path) => self.changed_on_nas(&path),
+                    Event::Watching | Event::Missed => self.verify_from.store(now(), Relaxed),
+                });
+            }
+            self.pause(Duration::from_secs(5));
+        }
+    }
+
+    fn changed_on_nas(&self, path: &str) {
+        let parent = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
+        let mut folder = ROOT;
+        for part in parent.split('\\').filter(|p| !p.is_empty()) {
+            match self.index.child(folder, part) {
+                Ok(Some(entry)) => folder = entry.id,
+                // Not indexed yet, so there is nothing to correct.
+                _ => return,
+            }
+        }
+        let Ok(entry) = self.entry(folder) else {
+            return;
+        };
+        if entry.listed != 0 {
+            // Changes come in bursts; read a folder once for many of them.
+            let recent = now() - entry.listed < 2000;
+            self.read_soon(
+                folder,
+                Duration::from_millis(if recent { 1000 } else { 250 }),
+            );
+        }
+    }
+
+    /// Notices a lost or restored connection, and keeps the free space up to date.
+    fn monitor(&self) {
+        let mut misses = 0;
+        let mut space_due = Instant::now();
+        while !self.stop.load(Relaxed) {
+            if self.nas.reachable(Duration::from_secs(4)) {
+                misses = 0;
+                if !self.online.swap(true, Relaxed) {
+                    space_due = Instant::now();
+                    self.changed.notify_all();
+                }
+                if space_due <= Instant::now() {
+                    space_due += Duration::from_secs(60);
+                    if let Ok((total, free)) = self.nas.space() {
+                        let _ = self.index.set_meta("space", &format!("{total} {free}"));
+                    }
+                }
+            } else {
+                misses += 1;
+                if misses >= 2 {
+                    self.online.store(false, Relaxed);
+                }
+            }
+            let steady = self.online() && misses == 0;
+            self.pause(Duration::from_secs(if steady { 15 } else { 3 }));
+        }
+    }
+
+    /// Total and free bytes, as last reported by the NAS.
+    pub fn space(&self) -> (u64, u64) {
+        let text = self.index.meta("space").unwrap_or_default();
+        let mut numbers = text.split(' ').map(|n| n.parse().unwrap_or(0));
+        (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+    }
+}
+
+fn other(error: anyhow::Error) -> io::Error {
+    io::Error::other(error)
+}
+
+/// Waits for the threads started by [`Engine::start`], but not forever: a request to a NAS
+/// that has just gone away can take Windows a minute to give up on.
+pub fn join(threads: Vec<thread::JoinHandle<()>>, limit: Duration) -> Result<()> {
+    let end = Instant::now() + limit;
+    for thread in threads {
+        while !thread.is_finished() {
+            anyhow::ensure!(Instant::now() < end, "the NAS is not responding");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct Fixture {
+        folder: PathBuf,
+        engine: Arc<Engine>,
+        threads: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let folder =
+                std::env::temp_dir().join(format!("neardisk-engine-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(folder.join(r"share\a\b\c")).unwrap();
+            fs::write(folder.join(r"share\a\b\c\deep.txt"), "deep").unwrap();
+            let share = folder.join("share").to_str().unwrap().to_string();
+            let index = Index::open(&folder.join("index.db"), &share).unwrap();
+            Self {
+                engine: Engine::new(index, Nas::new(&share)),
+                folder,
+                threads: vec![],
+            }
+        }
+
+        fn wait_until(&self, what: &str, mut done: impl FnMut() -> bool) {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !done() {
+                assert!(Instant::now() < end, "timed out: {what}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn finish(self) {
+            self.engine.stop();
+            join(self.threads, Duration::from_secs(10)).unwrap();
+            drop(self.engine);
+            fs::remove_dir_all(self.folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn finds_deep_paths_before_anything_is_indexed() {
+        let fixture = Fixture::new("find");
+        let engine = &fixture.engine;
+        let found = engine.find(r"\A\b\C\DEEP.txt").unwrap();
+        assert_eq!((found.item.name.as_str(), found.item.size), ("deep.txt", 4));
+        assert_eq!(engine.find(r"\").unwrap().id, ROOT);
+        let code = |path| engine.find(path).unwrap_err().raw_os_error();
+        assert_eq!(code(r"\a\nope.txt"), Some(2));
+        assert_eq!(code(r"\nope\file.txt"), Some(3));
+        assert_eq!(code(r"\a\b\c\deep.txt\x"), Some(2));
+        fixture.finish();
+    }
+
+    #[test]
+    fn indexes_everything_and_follows_changes() {
+        let mut fixture = Fixture::new("follow");
+        fixture.threads = fixture.engine.start();
+        let engine = fixture.engine.clone();
+        fixture.wait_until("first index", || {
+            let totals = engine.index.totals().unwrap();
+            totals.files == 1 && totals.folders == 3 && totals.unlisted == 0
+        });
+        let share = fixture.folder.join("share");
+        // Give the notification time to become active, so this tests notifications, not rescans.
+        thread::sleep(Duration::from_millis(500));
+        fs::write(share.join(r"a\new.txt"), "hello").unwrap();
+        fixture.wait_until("new file", || engine.find(r"\a\new.txt").is_ok());
+        fixture.wait_until("note", || {
+            engine
+                .take_notes()
+                .iter()
+                .any(|n| n.path == r"\a\new.txt" && n.action == Action::Added)
+        });
+        fs::remove_dir_all(share.join(r"a\b")).unwrap();
+        fixture.wait_until("removed folder", || engine.find(r"\a\b").is_err());
+        assert_eq!(engine.index.totals().unwrap().files, 1);
+        drop(engine);
+        fixture.finish();
+    }
+
+    #[test]
+    fn known_folders_stay_available_offline() {
+        let fixture = Fixture::new("offline");
+        let engine = &fixture.engine;
+        engine.find(r"\a\b").unwrap();
+        engine.online.store(false, Relaxed);
+        assert!(engine.find(r"\a\b").is_ok());
+        let error = engine.find(r"\a\b\c\deep.txt").unwrap_err();
+        assert!(is_offline(&error));
+        fixture.finish();
+    }
+}
