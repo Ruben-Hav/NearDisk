@@ -75,6 +75,8 @@ struct Source {
     /// When this was last known to be the current version.
     checked: AtomicI64,
     closed: AtomicBool,
+    /// Whether it was requested to be kept open.
+    held: AtomicBool,
 }
 
 impl Source {
@@ -86,6 +88,7 @@ impl Source {
             file: Mutex::default(),
             checked: AtomicI64::new(0),
             closed: AtomicBool::new(false),
+            held: AtomicBool::new(false),
         })
     }
 
@@ -143,16 +146,19 @@ impl Pattern {
 pub struct Reader {
     entry: Entry,
     path: String,
+    /// Whether it can be a running program.
+    execute: bool,
     source: Mutex<Option<Arc<Source>>>,
     pattern: Mutex<Pattern>,
 }
 
 impl Reader {
     /// `path` is below the share, without a leading backslash.
-    pub fn new(entry: Entry, path: String) -> Self {
+    pub fn new(entry: Entry, path: String, execute: bool) -> Self {
         Self {
             entry,
             path,
+            execute,
             source: Mutex::default(),
             pattern: Mutex::default(),
         }
@@ -208,6 +214,9 @@ enum Job {
     Block(Arc<Source>, u32),
     /// A whole small file that is probably next.
     File(Arc<Source>),
+    /// Keeps a program open on the NAS while it runs, so that nobody replaces it there. That
+    /// would happen by itself without the cache.
+    Hold(Arc<Source>),
 }
 
 #[derive(Default)]
@@ -340,6 +349,12 @@ impl Fetcher {
         let block = |at: u64| (at / BLOCK as u64) as u32;
         let (first, last) = (block(offset), block(end - 1));
         self.check(source, Some(first))?;
+        if reader.execute && !source.held.swap(true, Relaxed) {
+            let mut state = self.state.lock().unwrap();
+            state.jobs.push_back(Job::Hold(source.clone()));
+            drop(state);
+            self.wake(1);
+        }
 
         let (until, keep) = {
             let mut pattern = reader.pattern.lock().unwrap();
@@ -494,7 +509,7 @@ impl Fetcher {
         let waiting = |state: &State| {
             let files = state.jobs.iter().filter_map(|job| match job {
                 Job::File(source) => Some(source.size()),
-                Job::Block(..) => None,
+                _ => None,
             });
             files.fold((0, 0), |(n, bytes), size| (n + 1, bytes + size))
         };
@@ -670,7 +685,7 @@ impl Fetcher {
             let next = state
                 .jobs
                 .iter()
-                .position(|job| matches!(job, Job::Block(..)))
+                .position(|job| !matches!(job, Job::File(_)))
                 .or_else(|| (state.files < FILES_AT_ONCE && !state.jobs.is_empty()).then_some(0));
             let Some(job) = next.and_then(|at| state.jobs.remove(at)) else {
                 state = self.work.wait(state).unwrap();
@@ -687,6 +702,11 @@ impl Fetcher {
                 }
                 Job::File(source) => {
                     let _ = self.read_early(&source);
+                }
+                Job::Hold(source) => {
+                    if !source.closed.load(Relaxed) {
+                        let _ = self.open(&source);
+                    }
                 }
             }
             state = self.state.lock().unwrap();
@@ -817,7 +837,7 @@ mod tests {
         }
 
         fn open(&self, path: &str) -> Reader {
-            Reader::new(self.engine.find(path).unwrap(), path.into())
+            Reader::new(self.engine.find(path).unwrap(), path.into(), false)
         }
 
         fn read(&self, path: &str, offset: u64, length: usize) -> Vec<u8> {
@@ -987,6 +1007,25 @@ mod tests {
         });
         assert!(fixture.read("a", 0, 3 * BLOCK) == contents(0, 3 * BLOCK));
         drop(lock);
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_cached_program_is_still_kept_open_while_it_runs() {
+        let fixture = Fixture::new("program", TRUST, &[("a.exe", 9000)]);
+        fixture.read("a.exe", 0, 9000);
+        let entry = fixture.engine.find("a.exe").unwrap();
+        let program = Reader::new(entry, "a.exe".into(), true);
+        let is_free = || {
+            let mut options = fs::OpenOptions::new();
+            let file = options.read(true).share_mode(0);
+            file.open(fixture.share("a.exe")).is_ok()
+        };
+        fixture.wait_until("closed", is_free);
+        fixture.fetcher.read(&program, &mut [0; 100], 0).unwrap();
+        fixture.wait_until("kept open", || !is_free());
+        drop(program);
+        fixture.wait_until("closed again", is_free);
         fixture.finish();
     }
 

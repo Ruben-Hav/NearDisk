@@ -15,8 +15,9 @@ use windows_sys::Win32::{
         STATUS_MEDIA_WRITE_PROTECTED,
     },
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_NORMAL, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
-        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FILE_ATTRIBUTE_NORMAL, FILE_EXECUTE, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE,
     },
     System::{
         LibraryLoader::LoadLibraryW,
@@ -145,7 +146,7 @@ impl FileSystemContext for Drive {
         &self,
         name: &U16CStr,
         _create_options: u32,
-        _granted_access: u32,
+        granted_access: u32,
         info: &mut OpenFileInfo,
     ) -> FspResult<Open> {
         let (entry, _) = self.find(name)?;
@@ -156,7 +157,8 @@ impl FileSystemContext for Drive {
             .ok()
             .flatten()
             .ok_or(FspError::WIN32(2))?;
-        let reader = Reader::new(entry.clone(), path.clone());
+        let execute = granted_access & FILE_EXECUTE != 0;
+        let reader = Reader::new(entry.clone(), path.clone(), execute);
         let path = format!("\\{path}");
         describe(&entry, info.as_mut());
         // The name as stored on the NAS, whatever case the program used.
