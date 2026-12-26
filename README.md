@@ -24,6 +24,7 @@ The first index is built in the background. You can use the drive in the meantim
 - Changes made elsewhere show up within seconds if the NAS reports them. Otherwise a folder is checked when you open it.
 - Recently used files take up to 20 GB on your PC. You can change that or turn it off. They also open when the NAS is off.
 - Before using such a copy, NearDisk asks the NAS if the file is still the same. An edit that keeps both size and date can be missed if it's made while NearDisk isn't running.
+- **Prepare thumbnails in the background** has Windows make them all once, while you don't use the drive. That reads every photo and video, so it can take hours on a large share.
 - Only you, administrators and Windows itself can open the drive.
 - Settings are in `%LOCALAPPDATA%\NearDisk`, the index and copies in `NearDiskCache` below that. Let your backup program skip `NearDiskCache`. Passwords stay in Windows Credential Manager.
 - NearDisk sends nothing to anyone but your NAS.

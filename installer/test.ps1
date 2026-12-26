@@ -27,9 +27,13 @@ foreach ($i in 1..40) {
     (New-Object Random $i).NextBytes($bytes)
     [IO.File]::WriteAllBytes("$folder\file $i.bin", $bytes)
 }
+Add-Type -AssemblyName System.Drawing
+$picture = New-Object Drawing.Bitmap 640, 400
+$picture.Save("$source\picture.png", [Drawing.Imaging.ImageFormat]::Png)
+$picture.Dispose()
 New-SmbShare -Name neardisk-test -Path $source -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null
 New-Item -ItemType Directory -Force $data | Out-Null
-"share = '\\localhost\neardisk-test'`nletter = 'N'`nlabel = 'Test'" | Set-Content "$data\config.toml" -Encoding ascii
+"share = '\\localhost\neardisk-test'`nletter = 'N'`nlabel = 'Test'`nthumbnails = true" | Set-Content "$data\config.toml" -Encoding ascii
 
 $setup = Start-Process dist\NearDisk-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
 if ($setup.ExitCode) { throw "Setup failed with code $($setup.ExitCode)" }
@@ -43,7 +47,9 @@ Check 'it looks like a local NTFS drive' {
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
 Check 'files are kept on this PC' { (Get-Content "$data\status.json" | ConvertFrom-Json).cached -gt 20MB }
-$file = Get-ChildItem $source -Recurse -File | Select-Object -Last 1
+Check 'thumbnails are prepared by a helper' { (Get-Process neardisk).Count -gt 1 } 60
+Check 'and none are left to do' { (Get-Content "$data\status.json" | ConvertFrom-Json).thumbnails -eq 0 -and (Get-Process neardisk).Count -eq 1 } 60
+$file = Get-ChildItem $source -Recurse -File -Filter *.bin | Select-Object -Last 1
 $copy = 'N:' + $file.FullName.Substring("$source".Length)
 $date = $file.LastWriteTimeUtc
 $bytes = [IO.File]::ReadAllBytes($file.FullName)
