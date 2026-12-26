@@ -51,10 +51,10 @@ const AGAIN: Duration = Duration::from_secs(300);
 const BATCH: usize = 500;
 /// Windows scales this one down for all smaller sizes.
 const SIZE: u32 = 256;
-const KINDS: [&str; 29] = [
+const KINDS: [&str; 28] = [
     "jpg", "jpeg", "jfif", "png", "heic", "heif", "webp", "avif", "gif", "bmp", "tif", "tiff",
     "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "mp4", "m4v", "mov", "mkv", "avi",
-    "wmv", "webm", "mpg", "mts",
+    "wmv", "webm", "mpg",
 ];
 
 fn has_thumbnail(entry: &Entry) -> bool {
