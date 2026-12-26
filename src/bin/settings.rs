@@ -49,7 +49,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(icon)
-            .with_inner_size([440.0, 556.0])
+            .with_inner_size([440.0, 610.0])
             .with_resizable(false)
             .with_maximize_button(false),
         centered: true,
@@ -312,6 +312,21 @@ impl App {
             })
             .inner
         });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.form.thumbnails,
+                "Prepare thumbnails in the background",
+            );
+            if self.form.thumbnails && self.status.thumbnails > 0 {
+                ui.weak(format!("{} left", grouped(self.status.thumbnails)));
+            }
+        });
+        ui.label(
+            RichText::new("Reads every photo and video once, while you don't use the drive.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
         ui.checkbox(&mut self.sign_in, "Sign in with a user name and password");
         if self.sign_in {
             ui.add_space(4.0);

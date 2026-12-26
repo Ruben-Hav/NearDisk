@@ -32,6 +32,8 @@ pub struct Status {
     pub bytes: u64,
     /// Bytes of file contents kept on this PC.
     pub cached: u64,
+    /// Files that still need a thumbnail.
+    pub thumbnails: u64,
     pub total_space: u64,
     pub free_space: u64,
     /// Seconds since 1970. An old value means the background app is not running.

@@ -15,6 +15,8 @@ pub struct Config {
     pub label: String,
     /// How much file contents to keep on this PC, in GB. 0 keeps nothing.
     pub cache: u32,
+    /// Has Windows make thumbnails for the whole drive in the background.
+    pub thumbnails: bool,
     pub enabled: bool,
 }
 
@@ -25,6 +27,7 @@ impl Default for Config {
             letter: 'N',
             label: "NAS".into(),
             cache: 20,
+            thumbnails: false,
             enabled: true,
         }
     }

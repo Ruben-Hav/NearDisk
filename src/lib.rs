@@ -9,6 +9,7 @@ pub mod index;
 pub mod nas;
 pub mod signin;
 pub mod status;
+pub mod thumbs;
 pub mod watch;
 pub mod win;
 

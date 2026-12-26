@@ -153,7 +153,8 @@ impl Index {
             .optional()?;
         if known.as_deref() != Some(&key) {
             db.execute_batch(
-                "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS blocks; DELETE FROM meta;",
+                "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS blocks;
+                 DROP TABLE IF EXISTS thumbs; DELETE FROM meta;",
             )?;
         }
         db.execute_batch(
@@ -169,7 +170,8 @@ impl Index {
                file INTEGER NOT NULL, block INTEGER NOT NULL, tag INTEGER NOT NULL,
                segment INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
                checksum INTEGER NOT NULL, PRIMARY KEY(file, block)) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS blocks_segment ON blocks(segment);",
+             CREATE INDEX IF NOT EXISTS blocks_segment ON blocks(segment);
+             CREATE TABLE IF NOT EXISTS thumbs(file INTEGER PRIMARY KEY, tag INTEGER NOT NULL);",
         )?;
         db.execute("INSERT OR REPLACE INTO meta VALUES('index',?1)", [key])?;
         Ok(Self {
@@ -275,6 +277,47 @@ impl Index {
             parts.reverse();
             Ok(Some(parts.join("\\")))
         })
+    }
+
+    /// Files whose current version has no thumbnail yet: when they were written, and their id.
+    pub fn without_thumbnail(
+        &self,
+        wanted: impl Fn(&Entry) -> bool,
+        tag: impl Fn(&Entry) -> i64,
+    ) -> Result<Vec<(u64, i64)>> {
+        self.read(|db| {
+            let mut query = db.prepare_cached(&format!(
+                "SELECT {COLUMNS},tag FROM entries LEFT JOIN thumbs ON file=id
+                 WHERE NOT attrs & 16 AND size>0"
+            ))?;
+            let mut rows = query.query([])?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                let entry = entry(row)?;
+                let known: Option<i64> = row.get("tag")?;
+                if wanted(&entry) && known != Some(tag(&entry)) {
+                    found.push((entry.item.written, entry.id));
+                }
+            }
+            Ok(found)
+        })
+    }
+
+    /// Remembers that Windows was asked for a thumbnail of this version.
+    pub fn set_thumbnail(&self, file: i64, tag: i64) -> Result<()> {
+        let db = self.writer.lock().unwrap();
+        db.prepare_cached("INSERT OR REPLACE INTO thumbs VALUES(?1,?2)")?
+            .execute([file, tag])?;
+        Ok(())
+    }
+
+    /// Starts over with thumbnails.
+    pub fn forget_thumbnails(&self) -> Result<()> {
+        self.writer
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM thumbs", [])?;
+        Ok(())
     }
 
     /// Folders last read before `before`, oldest first. Links are only read when visited.
@@ -659,6 +702,40 @@ mod tests {
             1
         );
         assert_eq!(names(&index, ROOT, None), ["Same"]);
+        drop(index);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn thumbnails_are_made_once_for_every_version() {
+        let (folder, index) = index("thumbs");
+        let mut picture = item("a.jpg", 0, 5);
+        let items = vec![
+            picture.clone(),
+            item("b.jpg", 0, 0),
+            item("c.jpg", DIRECTORY, 0),
+            item("d.txt", 0, 5),
+        ];
+        index.apply_listing(ROOT, items.clone(), 1).unwrap();
+        let id = index.child(ROOT, "a.jpg").unwrap().unwrap().id;
+        let tag = |entry: &Entry| entry.item.written as i64;
+        let left = || {
+            index
+                .without_thumbnail(|e| e.item.name.ends_with("jpg"), tag)
+                .unwrap()
+        };
+        assert_eq!(left(), [(1, id)]);
+        index.set_thumbnail(id, 1).unwrap();
+        assert!(left().is_empty());
+
+        picture.written = 2;
+        let mut items = items;
+        items[0] = picture;
+        index.apply_listing(ROOT, items, 2).unwrap();
+        assert_eq!(left(), [(2, id)]);
+        index.set_thumbnail(id, 2).unwrap();
+        index.forget_thumbnails().unwrap();
+        assert_eq!(left(), [(2, id)]);
         drop(index);
         std::fs::remove_dir_all(folder).unwrap();
     }

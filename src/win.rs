@@ -1,20 +1,38 @@
 //! Small safe wrappers around the Windows calls used in more than one place.
 
-use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, ptr};
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io,
+    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    path::Path,
+    ptr,
+    sync::Mutex,
+};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree,
-        WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+        HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
     },
     Security::{
+        AppLocker::{
+            SAFER_LEVEL_OPEN, SAFER_LEVELID_NORMALUSER, SAFER_SCOPEID_USER, SaferCloseLevel,
+            SaferComputeTokenFromLevel, SaferCreateLevel,
+        },
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            ConvertStringSidToSidW,
         },
-        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetTokenInformation, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
     },
+    System::Pipes::CreatePipe,
+    System::SystemServices::SE_GROUP_INTEGRITY,
     System::Threading::{
-        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenMutexW,
-        OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+        BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CreateEventW, CreateMutexW,
+        CreateProcessAsUserW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenMutexW,
+        OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
     },
 };
 
@@ -131,5 +149,133 @@ pub fn security_descriptor(sddl: &str) -> io::Result<Vec<u8>> {
         let bytes = std::slice::from_raw_parts(descriptor as *const u8, length as usize).to_vec();
         LocalFree(descriptor.cast());
         Ok(bytes)
+    }
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The current user without administrator rights, also if this program has them.
+fn limited_token() -> io::Result<Handle> {
+    unsafe {
+        let mut level = ptr::null_mut();
+        check(SaferCreateLevel(
+            SAFER_SCOPEID_USER,
+            SAFER_LEVELID_NORMALUSER,
+            SAFER_LEVEL_OPEN,
+            &mut level,
+            ptr::null(),
+        ))?;
+        let mut token = ptr::null_mut();
+        let none = ptr::null_mut();
+        let made = check(SaferComputeTokenFromLevel(level, none, &mut token, 0, none));
+        SaferCloseLevel(level);
+        made?;
+        let token = Handle(token);
+        // The groups are limited now, but not yet the integrity level. This one is "medium".
+        let mut sid = ptr::null_mut();
+        check(ConvertStringSidToSidW(
+            wide("S-1-16-8192").as_ptr(),
+            &mut sid,
+        ))?;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        let size = size_of_val(&label) as u32;
+        let set = SetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            (&raw const label).cast(),
+            size,
+        );
+        let set = check(set);
+        LocalFree(sid.cast());
+        set.map(|()| token)
+    }
+}
+
+/// Starts a program without administrator rights. Returns the process, and the other ends of its
+/// input and output.
+pub fn start_limited(program: &Path, argument: &str) -> io::Result<(Handle, File, File)> {
+    // A process that is started at the same time would get these pipes too, and keep them open.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap();
+    let token = limited_token()?;
+    let pipe = || unsafe {
+        let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
+        check(CreatePipe(&mut read, &mut write, ptr::null(), 0))?;
+        io::Result::Ok((Handle(read), Handle(write)))
+    };
+    let (its_input, input) = pipe()?;
+    let (output, its_output) = pipe()?;
+    let mut command = wide(format!("\"{}\" {argument}", program.display()));
+    unsafe {
+        for handle in [&its_input, &its_output] {
+            check(SetHandleInformation(
+                handle.0,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            ))?;
+        }
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: its_input.0,
+            hStdOutput: its_output.0,
+            hStdError: its_output.0,
+            ..Default::default()
+        };
+        let mut started = PROCESS_INFORMATION::default();
+        check(CreateProcessAsUserW(
+            token.0,
+            wide(program).as_ptr(),
+            command.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+            ptr::null(),
+            ptr::null(),
+            &startup,
+            &mut started,
+        ))?;
+        drop(Handle(started.hThread));
+        let file = |handle: Handle| {
+            let handle = std::mem::ManuallyDrop::new(handle);
+            File::from_raw_handle(handle.0)
+        };
+        Ok((Handle(started.hProcess), file(input), file(output)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn limited_programs_have_no_administrator_rights() {
+        let whoami = Path::new(r"C:\Windows\System32\whoami.exe");
+        let (_process, input, mut output) = start_limited(whoami, "/all").unwrap();
+        drop(input);
+        let mut text = Vec::new();
+        output.read_to_end(&mut text).unwrap();
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.contains(&current_user_sid().unwrap()), "{text}");
+        assert!(text.contains("S-1-16-8192"), "{text}");
+        for right in [
+            "SeDebugPrivilege",
+            "SeTakeOwnershipPrivilege",
+            "SeBackupPrivilege",
+        ] {
+            assert!(!text.contains(right), "{text}");
+        }
     }
 }

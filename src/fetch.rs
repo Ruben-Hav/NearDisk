@@ -42,6 +42,8 @@ const EARLY_BYTES: u64 = 48 << 20;
 const EARLY_PART: u64 = 16 << 20;
 /// How many of the next files to ask about, if they are cached already.
 const CHECK_FILES: usize = 32;
+/// How many files can be read at once to prepare thumbnails.
+pub const HELPERS: usize = 2;
 /// Files read shortly after each other belong together.
 const TOGETHER: Duration = Duration::from_secs(2);
 /// Blocks to keep in memory while files are being read.
@@ -88,14 +90,23 @@ struct Source {
     closed: AtomicBool,
     /// Whether it was requested to be kept open.
     held: AtomicBool,
-    /// Whether this is for a file that nobody opened yet.
-    early: bool,
+    purpose: Purpose,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// A program is reading it.
+    Program,
+    /// Nobody opened it yet.
+    Early,
+    /// To prepare its thumbnail, which nobody is waiting for.
+    Thumbnail,
 }
 
 impl Source {
-    fn new(entry: Entry, path: String, early: bool) -> Arc<Self> {
+    fn new(entry: Entry, path: String, purpose: Purpose) -> Arc<Self> {
         Arc::new(Self {
-            early,
+            purpose,
             tag: tag(&entry),
             entry,
             path,
@@ -332,6 +343,9 @@ pub struct Fetcher {
     /// Blocks on their way to the cache.
     keep: SyncSender<(Key, Block)>,
     kept: Mutex<Option<Receiver<(Key, Block)>>>,
+    /// Files that are only read to prepare their thumbnail.
+    quiet: [AtomicI64; HELPERS],
+    last_read: AtomicI64,
     stop: AtomicBool,
     trust: i64,
 }
@@ -348,6 +362,8 @@ impl Fetcher {
             for_checkers: Condvar::new(),
             keep,
             kept: Mutex::new(Some(kept)),
+            quiet: Default::default(),
+            last_read: AtomicI64::new(now()),
             stop: AtomicBool::new(false),
             trust: TRUST,
         })
@@ -380,6 +396,22 @@ impl Fetcher {
         self.for_checkers.notify_all();
     }
 
+    /// While a helper prepares the thumbnail of this file, reading it doesn't count as using the
+    /// drive, and doesn't push anything out of the cache.
+    pub fn set_quiet(&self, helper: usize, file: Option<i64>) {
+        self.quiet[helper].store(file.unwrap_or(0), Relaxed);
+    }
+
+    fn is_quiet(&self, file: i64) -> bool {
+        self.quiet.iter().any(|quiet| quiet.load(Relaxed) == file)
+    }
+
+    /// How long ago a program read something.
+    pub fn unused_for(&self) -> Duration {
+        let time = now() - self.last_read.load(Relaxed);
+        Duration::from_millis(time.max(0) as u64)
+    }
+
     /// Bytes in the cache on this PC.
     pub fn cached(&self) -> u64 {
         self.cache.as_ref().map_or(0, Cache::used)
@@ -387,7 +419,10 @@ impl Fetcher {
 
     /// Reads part of a file. Returns 0 at the end.
     pub fn read(&self, reader: &Reader, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.engine.used();
+        if !self.is_quiet(reader.entry.id) {
+            self.engine.used();
+            self.last_read.store(now(), Relaxed);
+        }
         let mut result = Err(Failure::Changed);
         for _ in 0..4 {
             let source = self.source(reader);
@@ -426,7 +461,12 @@ impl Fetcher {
         slot.get_or_insert_with(|| {
             let current = self.engine.index.by_id(reader.entry.id).ok().flatten();
             let entry = current.unwrap_or_else(|| reader.entry.clone());
-            Source::new(entry, reader.path.clone(), false)
+            let purpose = if self.is_quiet(entry.id) {
+                Purpose::Thumbnail
+            } else {
+                Purpose::Program
+            };
+            Source::new(entry, reader.path.clone(), purpose)
         })
         .clone()
     }
@@ -473,6 +513,9 @@ impl Fetcher {
                 // It probably stops there. If it goes on after all, start small again.
                 until = until.min(stop.max(end + 2 * end.saturating_sub(stop)));
             }
+            if source.purpose == Purpose::Thumbnail && size > EARLY {
+                until = until.min(end + WHOLE);
+            }
             let until = block(until.min(size) - 1).max(last);
             let from = pattern.ahead.max(first + 1);
             pattern.ahead = pattern.ahead.max(until + 1);
@@ -482,7 +525,7 @@ impl Fetcher {
             }
             (until, keep)
         };
-        if offset == 0 {
+        if offset == 0 && source.purpose == Purpose::Program {
             self.read_folder_ahead(source);
         }
         debug_assert!(until >= last);
@@ -661,7 +704,7 @@ impl Fetcher {
             } else {
                 format!("{prefix}\\{}", entry.item.name)
             };
-            Source::new(entry, path, true)
+            Source::new(entry, path, Purpose::Early)
         };
         let is_next = |entry: &Entry| {
             !entry.is_dir() && entry.item.size > 0 && kinds.contains_key(&Kind::of(entry))
@@ -791,7 +834,7 @@ impl Fetcher {
             && let Some((data, old)) = cache.get(&self.engine.index, key)
         {
             let data = Arc::new(data);
-            if old {
+            if old && source.purpose != Purpose::Thumbnail {
                 let _ = self.keep.try_send((key, data.clone()));
             }
             return Ok(data);
@@ -803,6 +846,9 @@ impl Fetcher {
             return Err(Failure::Changed);
         }
         let data = Arc::new(data);
+        if source.purpose == Purpose::Thumbnail {
+            return Ok(data);
+        }
         // Streaming one huge file should not push everything else out of the cache.
         let largest = self.cache.as_ref().map(Cache::largest_file);
         let name = source.entry.item.name.to_lowercase();
@@ -840,7 +886,7 @@ impl Fetcher {
         let file = Arc::new(file);
         *slot = Some(file.clone());
         source.checked.store(time, Relaxed);
-        if source.early {
+        if source.purpose == Purpose::Early {
             self.checked_early(source);
         }
         Ok(file)
@@ -1037,12 +1083,20 @@ mod tests {
         }
 
         fn has(&self, path: &str, block: u32) -> bool {
-            let source = Source::new(self.engine.find(path).unwrap(), path.into(), false);
+            let source = Source::new(
+                self.engine.find(path).unwrap(),
+                path.into(),
+                Purpose::Program,
+            );
             self.fetcher.has(source.key(block))
         }
 
         fn on_disk(&self, path: &str, block: u32) -> bool {
-            let source = Source::new(self.engine.find(path).unwrap(), path.into(), false);
+            let source = Source::new(
+                self.engine.find(path).unwrap(),
+                path.into(),
+                Purpose::Program,
+            );
             let cache = self.fetcher.cache.as_ref().unwrap();
             cache.contains(&self.engine.index, source.key(block))
         }
@@ -1317,7 +1371,7 @@ mod tests {
         // When all of it is cached, it is checked early.
         let checked = |i: usize| {
             let entry = fixture.engine.find(&names[i]).unwrap();
-            let source = Source::new(entry, names[i].clone(), false);
+            let source = Source::new(entry, names[i].clone(), Purpose::Program);
             let state = fixture.fetcher.state.lock().unwrap();
             state.early.contains_key(&source.key(0))
         };
@@ -1372,6 +1426,24 @@ mod tests {
         for (i, name) in names.iter().enumerate().rev() {
             assert!(fixture.read(name, 0, 3000) == contents(i as u64, 3000));
         }
+        fixture.finish();
+    }
+
+    #[test]
+    fn preparing_a_thumbnail_leaves_the_cache_alone() {
+        let files = [("a.jpg", 3 * BLOCK), ("b.jpg", 3 * BLOCK), ("c.jpg", 3000)];
+        let fixture = Fixture::new("quiet", TRUST, &files);
+        let id = fixture.engine.find("a.jpg").unwrap().id;
+        fixture.fetcher.last_read.store(0, Relaxed);
+        fixture.fetcher.set_quiet(1, Some(id));
+        assert!(fixture.read("a.jpg", 0, 3 * BLOCK) == contents(0, 3 * BLOCK));
+        assert!(fixture.fetcher.unused_for() > FORGET_AFTER);
+        fixture.fetcher.set_quiet(1, None);
+
+        assert!(fixture.read("b.jpg", 0, 3 * BLOCK) == contents(1, 3 * BLOCK));
+        assert!(fixture.fetcher.unused_for() < FORGET_AFTER);
+        fixture.wait_until("cached", || (0..3).all(|b| fixture.on_disk("b.jpg", b)));
+        assert!((0..3).all(|block| !fixture.on_disk("a.jpg", block)));
         fixture.finish();
     }
 

@@ -1,6 +1,7 @@
 //! The background app: mounts the drive and keeps it up to date.
 //!
-//! `neardisk` runs it, `neardisk stop` stops a running copy.
+//! `neardisk` runs it, `neardisk stop` stops a running copy. It starts `neardisk thumbnails`
+//! itself, see `thumbs.rs`.
 #![windows_subsystem = "windows"]
 
 use anyhow::Result;
@@ -14,7 +15,9 @@ use neardisk::{
     instance_name,
     nas::Nas,
     status::{State, Status},
-    stop_name, win,
+    stop_name,
+    thumbs::{self, Thumbnails},
+    win,
 };
 use std::{
     fs,
@@ -27,6 +30,7 @@ use std::{
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("stop") => stop(),
+        Some(thumbs::HELPER) => thumbs::help(),
         _ => {
             if let Err(error) = run() {
                 log(&format!("stopped: {error:#}"));
@@ -69,6 +73,7 @@ struct Running {
     mount: Option<Mount>,
     engine: Arc<Engine>,
     fetcher: Arc<Fetcher>,
+    thumbnails: Option<Arc<Thumbnails>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -100,16 +105,33 @@ impl Running {
         ));
         let mut threads = engine.start();
         threads.extend(fetcher.start());
+        let mut thumbnails = None;
+        if config.thumbnails {
+            match Thumbnails::start(engine.clone(), fetcher.clone(), config.letter) {
+                Ok((running, more)) => {
+                    thumbnails = Some(running);
+                    threads.extend(more);
+                }
+                Err(error) => log(&format!("prepare thumbnails: {error}")),
+            }
+        } else {
+            // Turning it off and on again does everything once more.
+            let _ = engine.index.forget_thumbnails();
+        }
         Ok(Self {
             config,
             mount: Some(mount),
             engine,
             fetcher,
+            thumbnails,
             threads,
         })
     }
 
     fn stop(mut self) {
+        if let Some(thumbnails) = &self.thumbnails {
+            thumbnails.stop();
+        }
         self.mount = None;
         self.engine.stop();
         self.fetcher.stop();
@@ -137,6 +159,7 @@ impl Running {
             remaining: totals.unlisted,
             bytes: totals.bytes,
             cached: self.fetcher.cached(),
+            thumbnails: self.thumbnails.as_ref().map_or(0, |t| t.left()),
             total_space,
             free_space,
             ..Status::default()
