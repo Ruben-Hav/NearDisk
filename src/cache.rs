@@ -5,8 +5,8 @@
 //! is what was used last.
 
 use crate::{
-    index::{Index, Place},
-    nas::{Buffer, Version, space},
+    index::{Entry, Index, Place},
+    nas::{Buffer, space},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -33,11 +33,13 @@ pub struct Key {
 }
 
 /// Identifies a version of a file.
-pub fn tag(version: Version) -> i64 {
-    let mut bytes = [0; 24];
+pub fn tag(entry: &Entry) -> i64 {
+    let version = entry.item.version();
+    let mut bytes = [0; 32];
     bytes[..8].copy_from_slice(&version.size.to_le_bytes());
     bytes[8..16].copy_from_slice(&version.written.to_le_bytes());
-    bytes[16..].copy_from_slice(&version.changed.to_le_bytes());
+    bytes[16..24].copy_from_slice(&version.changed.to_le_bytes());
+    bytes[24..].copy_from_slice(&entry.stamp.to_le_bytes());
     xxh3_64(&bytes) as i64
 }
 
@@ -252,19 +254,30 @@ mod tests {
 
     #[test]
     fn every_kind_of_change_is_another_version() {
-        let version = |size, written, changed| {
-            tag(Version {
-                size,
-                written,
-                changed,
+        let version = |size, written, changed, stamp| {
+            tag(&Entry {
+                id: 5,
+                parent: 1,
+                item: crate::index::Item {
+                    name: "a".into(),
+                    attrs: 0,
+                    size,
+                    created: 0,
+                    accessed: 0,
+                    written,
+                    changed,
+                },
+                listed: 0,
+                stamp,
             })
         };
         let all = [
-            version(1, 2, 3),
-            version(2, 2, 3),
-            version(1, 3, 3),
-            version(1, 2, 4),
-            version(3, 2, 1),
+            version(1, 2, 3, 4),
+            version(2, 2, 3, 4),
+            version(1, 3, 3, 4),
+            version(1, 2, 4, 4),
+            version(1, 2, 3, 5),
+            version(4, 3, 2, 1),
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(all[i + 1..].iter().all(|b| a != b));

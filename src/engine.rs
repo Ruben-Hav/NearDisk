@@ -466,7 +466,7 @@ impl Engine {
         }
     }
 
-    fn changed_on_nas(&self, path: &str) {
+    pub fn changed_on_nas(&self, path: &str) {
         let parent = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
         let mut folder = ROOT;
         for part in parent.split('\\').filter(|p| !p.is_empty()) {
@@ -479,6 +479,13 @@ impl Engine {
         let Ok(entry) = self.entry(folder) else {
             return;
         };
+        let name = path.rsplit('\\').next().unwrap_or(path);
+        if let Ok(Some(file)) = self.index.child(folder, name)
+            && !file.is_dir()
+        {
+            // Its size and date can still be the same, so the listing may not show it.
+            let _ = self.index.stamp(file.id);
+        }
         if entry.listed != 0 {
             // Changes come in bursts; read a folder once for many of them.
             let recent = now() - entry.listed < 2000;

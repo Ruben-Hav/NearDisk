@@ -21,7 +21,7 @@ pub const DIRECTORY: u32 = 0x10;
 pub const REPARSE: u32 = 0x400;
 /// Raise this when the table layout changes; the index is then rebuilt.
 const SCHEMA: i64 = 2;
-const COLUMNS: &str = "id,parent,name,attrs,size,created,accessed,written,changed,listed";
+const COLUMNS: &str = "id,parent,name,attrs,size,created,accessed,written,changed,listed,stamp";
 
 /// A file or folder as the NAS reported it. Times are Windows FILETIMEs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +63,9 @@ pub struct Entry {
     pub parent: i64,
     pub item: Item,
     pub listed: i64,
+    /// Goes up when the NAS reports a change to this file, because its size and date may still
+    /// be the same.
+    pub stamp: i64,
 }
 
 impl Entry {
@@ -127,6 +130,7 @@ fn entry(row: &Row) -> rusqlite::Result<Entry> {
             changed: row.get::<_, i64>(8)? as u64,
         },
         listed: row.get(9)?,
+        stamp: row.get(10)?,
     })
 }
 
@@ -157,10 +161,10 @@ impl Index {
                id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER NOT NULL, fold TEXT NOT NULL, name TEXT NOT NULL,
                attrs INTEGER NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,
                accessed INTEGER NOT NULL, written INTEGER NOT NULL, changed INTEGER NOT NULL,
-               listed INTEGER NOT NULL DEFAULT 0);
+               listed INTEGER NOT NULL DEFAULT 0, stamp INTEGER NOT NULL DEFAULT 0);
              CREATE UNIQUE INDEX IF NOT EXISTS entries_lookup ON entries(parent, fold);
              CREATE INDEX IF NOT EXISTS entries_age ON entries(listed) WHERE attrs & 16;
-             INSERT OR IGNORE INTO entries VALUES(1,0,'','',16,0,0,0,0,0,0);
+             INSERT OR IGNORE INTO entries VALUES(1,0,'','',16,0,0,0,0,0,0,0);
              CREATE TABLE IF NOT EXISTS blocks(
                file INTEGER NOT NULL, block INTEGER NOT NULL, tag INTEGER NOT NULL,
                segment INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
@@ -407,6 +411,16 @@ impl Index {
                 version.changed as i64
             ])?;
         *self.totals.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// Makes everything cached of a file outdated.
+    pub fn stamp(&self, id: i64) -> Result<()> {
+        self.writer
+            .lock()
+            .unwrap()
+            .prepare_cached("UPDATE entries SET stamp=max(stamp+1,?2) WHERE id=?1")?
+            .execute([id, now()])?;
         Ok(())
     }
 

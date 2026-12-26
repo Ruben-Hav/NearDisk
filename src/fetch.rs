@@ -40,8 +40,14 @@ const TOGETHER: Duration = Duration::from_secs(2);
 /// Blocks to keep in memory while files are being read.
 const MEMORY: usize = 64 << 20;
 const FORGET_AFTER: Duration = Duration::from_secs(20);
-/// Contents from the cache are used if their folder was checked at most this long ago (ms).
-const TRUST: i64 = 10_000;
+/// While a program goes through a folder, one look at that folder is good for this long (ms).
+/// Any other file is checked every time it is opened.
+const TRUST: i64 = 2_000;
+/// From this many files on, a program is going through a folder.
+const WALK: usize = 3;
+/// VeraCrypt puts the old date back after changing a container. That is noticed while NearDisk
+/// runs, but not afterwards, so these are not kept.
+const KEEPS_DATE: [&str; 2] = [".hc", ".tc"];
 /// Asking about one file is faster than listing a folder larger than this.
 const LARGE_FOLDER: usize = 500;
 
@@ -76,7 +82,7 @@ struct Source {
 impl Source {
     fn new(entry: Entry, path: String) -> Arc<Self> {
         Arc::new(Self {
-            tag: tag(entry.item.version()),
+            tag: tag(&entry),
             entry,
             path,
             file: Mutex::default(),
@@ -151,6 +157,19 @@ impl Reader {
             path,
             source: Mutex::default(),
             pattern: Mutex::default(),
+        }
+    }
+}
+
+impl Reader {
+    /// Lets go of an outdated version.
+    fn start_over(&self, old: &Arc<Source>) {
+        old.closed.store(true, Relaxed);
+        let mut slot = self.source.lock().unwrap();
+        // Another thread may have done this already.
+        if slot.as_ref().is_some_and(|source| Arc::ptr_eq(source, old)) {
+            *slot = None;
+            *self.pattern.lock().unwrap() = Pattern::default();
         }
     }
 }
@@ -266,6 +285,7 @@ impl Fetcher {
             if !matches!(result, Err(Failure::Changed)) {
                 break;
             }
+            reader.start_over(&source);
         }
         match result {
             Ok(read) => Ok(read),
@@ -289,23 +309,16 @@ impl Fetcher {
         }
     }
 
-    /// The version of the file that the index has now, which may have changed since it was opened.
+    /// The version that this program is reading. It stays the same until that one turns out to be
+    /// outdated, so that a program doesn't get a mix of old and new.
     fn source(&self, reader: &Reader) -> Arc<Source> {
-        let current = self.engine.index.by_id(reader.entry.id).ok().flatten();
-        let entry = current.unwrap_or_else(|| reader.entry.clone());
         let mut slot = reader.source.lock().unwrap();
-        match &*slot {
-            Some(source) if source.tag == tag(entry.item.version()) => source.clone(),
-            old => {
-                if let Some(old) = old {
-                    old.closed.store(true, Relaxed);
-                    *reader.pattern.lock().unwrap() = Pattern::default();
-                }
-                let source = Source::new(entry, reader.path.clone());
-                *slot = Some(source.clone());
-                source
-            }
-        }
+        slot.get_or_insert_with(|| {
+            let current = self.engine.index.by_id(reader.entry.id).ok().flatten();
+            let entry = current.unwrap_or_else(|| reader.entry.clone());
+            Source::new(entry, reader.path.clone())
+        })
+        .clone()
     }
 
     fn read_version(
@@ -359,45 +372,69 @@ impl Fetcher {
         Ok(copied)
     }
 
-    /// Makes sure that this is still the current version before anything cached is used.
+    /// Makes sure that this is still the current version before anything cached is used. The NAS
+    /// does not report every edit, so this has to ask.
     fn check(&self, source: &Source, block: Option<u32>) -> Result<(), Failure> {
         let checked = source.checked.load(Relaxed);
-        if now() - checked <= self.trust {
+        if now() - checked <= self.trust || !self.engine.online() {
+            // Without the NAS, the cache is the best there is.
             return Ok(());
         }
-        source.checked.store(now(), Relaxed);
         let parent = source.entry.parent;
-        if checked != 0 {
-            // In use for a while already, so do this in the background.
-            self.engine.recheck_folder(parent);
-            return Ok(());
-        }
-        if !self.engine.online() || block.is_some_and(|block| !self.has(source.key(block))) {
-            // Without the NAS, the cache is the best there is. And what isn't in the cache is
-            // compared when the file is opened on the NAS.
-            return Ok(());
-        }
-        if self.engine.is_fresh(parent, self.trust) {
-            return Ok(());
-        }
-        let large = self.engine.index.is_larger_than(parent, LARGE_FOLDER);
-        if large.unwrap_or(false) {
-            match self.open(source) {
-                Err(Failure::Os(code)) if !is_offline(&io::Error::from_raw_os_error(code)) => {
-                    return Err(Failure::Os(code));
-                }
-                Err(Failure::Changed) => return Err(Failure::Changed),
-                _ => {}
+        if checked == 0 {
+            if block.is_some_and(|block| !self.has(source.key(block))) {
+                // It has to be opened on the NAS anyway, and is compared then.
+                return Ok(());
+            }
+            if !self.is_walking(parent) || self.is_large(parent) {
+                return match self.open(source) {
+                    Err(Failure::Os(code)) if is_offline(&io::Error::from_raw_os_error(code)) => {
+                        self.engine.report(&io::Error::from_raw_os_error(code));
+                        Ok(())
+                    }
+                    result => result.map(|_| ()),
+                };
+            }
+            if !self.engine.is_fresh(parent, self.trust) {
+                // Checks all files in the folder at once.
+                let _ = self.engine.refresh(parent);
             }
         } else {
-            // Checks all files in the folder at once. If it fails, the cache is used as it is.
-            let _ = self.engine.refresh(parent);
+            // In use for a while already.
+            let file = source.file.lock().unwrap().clone();
+            match file {
+                Some(file) => self.compare(source, &file)?,
+                None => self.engine.recheck_folder(parent),
+            }
         }
+        source.checked.store(now(), Relaxed);
         match self.engine.index.by_id(source.entry.id) {
-            Ok(Some(entry)) if tag(entry.item.version()) == source.tag => Ok(()),
-            Ok(None) => Err(Failure::Os(2)), // file not found
+            Ok(Some(entry)) if tag(&entry) == source.tag => Ok(()),
+            Ok(None) if checked == 0 => Err(Failure::Os(2)), // file not found
+            Ok(None) => Ok(()),
             _ => Err(Failure::Changed),
         }
+    }
+
+    /// Compares an open file on the NAS with the version that the index has.
+    fn compare(&self, source: &Source, file: &NasFile) -> Result<(), Failure> {
+        let version = file.version()?;
+        if version == source.entry.item.version() {
+            return Ok(());
+        }
+        self.engine.correct(&source.entry, version);
+        Err(Failure::Changed)
+    }
+
+    fn is_walking(&self, folder: i64) -> bool {
+        let state = self.state.lock().unwrap();
+        let stream = state.streams.get(&folder);
+        stream.is_some_and(|s| s.count >= WALK && s.last.elapsed() < TOGETHER)
+    }
+
+    fn is_large(&self, folder: i64) -> bool {
+        let large = self.engine.index.is_larger_than(folder, LARGE_FOLDER);
+        large.unwrap_or(false)
     }
 
     fn has(&self, key: Key) -> bool {
@@ -442,7 +479,7 @@ impl Fetcher {
         });
         stream.last = time;
         stream.count += 1;
-        if stream.count < 3 || stream.ended {
+        if stream.count < WALK || stream.ended {
             return;
         }
         let name = &source.entry.item.name;
@@ -584,7 +621,10 @@ impl Fetcher {
         let data = Arc::new(data);
         // Streaming one huge file should not push everything else out of the cache.
         let largest = self.cache.as_ref().map(Cache::largest_file);
-        if largest.is_some_and(|largest| keep || source.size() <= largest) {
+        let name = source.entry.item.name.to_lowercase();
+        if largest.is_some_and(|largest| keep || source.size() <= largest)
+            && !KEEPS_DATE.iter().any(|end| name.ends_with(end))
+        {
             // If the disk can't keep up, the program should not have to wait for it.
             let _ = self.keep.try_send((key, data.clone()));
         }
@@ -603,11 +643,7 @@ impl Fetcher {
         let file = self.engine.nas.open(&source.path).inspect_err(|_| {
             self.engine.read_soon(source.entry.parent, Duration::ZERO);
         })?;
-        let version = file.version()?;
-        if version != source.entry.item.version() {
-            self.engine.correct(&source.entry, version);
-            return Err(Failure::Changed);
-        }
+        self.compare(source, &file)?;
         let file = Arc::new(file);
         *slot = Some(file.clone());
         source.checked.store(now(), Relaxed);
@@ -889,7 +925,7 @@ mod tests {
             file.set_modified(date).unwrap();
             drop(file);
             assert!(fixture.read("a", 0, 3 * BLOCK) == new);
-            // A program that had it open all the time gets the new contents too.
+            // A program that has it open all the time gets the new contents too.
             let mut buffer = vec![0; 100];
             fixture.fetcher.read(&reader, &mut buffer, 0).unwrap();
             assert!(buffer == new[..100]);
@@ -904,6 +940,47 @@ mod tests {
         let reader = fixture.open("a");
         fs::remove_file(&path).unwrap();
         assert!(fixture.fetcher.read(&reader, &mut [0; 4], 0).is_err());
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_reported_change_is_enough_to_read_a_file_again() {
+        let fixture = Fixture::new("stamp", TRUST, &[("a", 9000), ("b", 9000), ("x.HC", 9000)]);
+        for name in ["a", "b", "x.HC"] {
+            fixture.read(name, 0, 9000);
+        }
+        fixture.wait_until("cached", || {
+            fixture.on_disk("a", 0) && fixture.on_disk("b", 0)
+        });
+        fixture.engine.changed_on_nas("A");
+        assert!(!fixture.has("a", 0) && fixture.has("b", 0));
+        assert!(fixture.read("a", 0, 9000) == contents(0, 9000));
+        fixture.wait_until("cached again", || fixture.on_disk("a", 0));
+        // A container that hides its changes is only kept in memory.
+        assert!(fixture.has("x.hc", 0) && !fixture.on_disk("x.hc", 0));
+        fixture.finish();
+    }
+
+    #[test]
+    fn going_through_a_cached_folder_notices_edits_too() {
+        let names: Vec<String> = (10..40).map(|i| format!("{i}")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), 5000)).collect();
+        let fixture = Fixture::new("walk", 50, &files);
+        for name in &names {
+            fixture.read(name, 0, 5000);
+        }
+        thread::sleep(Duration::from_millis(100));
+        for (i, name) in names.iter().enumerate().skip(20) {
+            fs::write(fixture.share(name), contents(i as u64 + 500, 5000)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        for (i, name) in names.iter().enumerate() {
+            let seed = if i < 20 { i } else { i + 500 } as u64;
+            assert!(
+                fixture.read(name, 0, 5000) == contents(seed, 5000),
+                "{name}"
+            );
+        }
         fixture.finish();
     }
 
