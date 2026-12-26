@@ -196,6 +196,8 @@ enum Cell {
 struct Stream {
     last: Instant,
     count: usize,
+    /// The first name.
+    from: String,
     /// Continue after this name.
     until: String,
     ended: bool,
@@ -467,18 +469,24 @@ impl Fetcher {
         // Someone who copies a folder tree goes on in the next folder in the same way.
         let before = recent.map(|s| s.count).max().unwrap_or(0) / 2;
         state.streams.retain(|_, s| time - s.last < TOGETHER);
-        let stream = state.streams.entry(folder).or_insert(Stream {
+        let name = &source.entry.item.name;
+        let stream = state.streams.entry(folder).or_insert_with(|| Stream {
             last: time,
             count: before,
+            from: name.clone(),
             until: String::new(),
             ended: false,
         });
+        if *name == stream.from {
+            // Going through it once more.
+            stream.until.clear();
+            stream.ended = false;
+        }
         stream.last = time;
         stream.count += 1;
         if stream.count < WALK || stream.ended {
             return;
         }
-        let name = &source.entry.item.name;
         if stream.until.is_empty() || crate::index::fold(name) > crate::index::fold(&stream.until) {
             stream.until.clone_from(name);
         }
@@ -637,7 +645,15 @@ impl Fetcher {
             return Err(Failure::Os(1232)); // host unreachable
         }
         let time = now();
-        let file = self.engine.nas.open(&source.path).inspect_err(|_| {
+        let file = if source.entry.stamp == 0 {
+            // A virus scanner often reads the whole file first. This way, Windows remembers what
+            // it read, and it doesn't have to come from the NAS twice.
+            self.engine.nas.open_buffered(&source.path)
+        } else {
+            // What Windows remembers could be from before the change.
+            self.engine.nas.open(&source.path)
+        }
+        .inspect_err(|_| {
             self.engine.read_soon(source.entry.parent, Duration::ZERO);
         })?;
         self.compare(source, file.version()?)?;
@@ -962,11 +978,13 @@ mod tests {
         fixture.wait_until("cached", || (0..3).all(|block| fixture.on_disk("a", block)));
         fixture.forget_memory();
         // Nobody can open it for reading like this, but its date can still be looked up.
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(fixture.share("a"))
-            .unwrap();
+        let mut lock = None;
+        fixture.wait_until("closed by the threads that read ahead", || {
+            let mut options = fs::OpenOptions::new();
+            let file = options.read(true).share_mode(0).open(fixture.share("a"));
+            lock = file.ok();
+            lock.is_some()
+        });
         assert!(fixture.read("a", 0, 3 * BLOCK) == contents(0, 3 * BLOCK));
         drop(lock);
         fixture.finish();
@@ -1064,6 +1082,17 @@ mod tests {
         for (i, name) in names.iter().enumerate() {
             assert!(fixture.read(name, 0, 3000) == contents(i as u64, 3000));
         }
+        // When all of it is cached, it is checked early.
+        let checked = |i: usize| {
+            let source = Source::new(fixture.engine.find(&names[i]).unwrap(), names[i].clone());
+            let state = fixture.fetcher.state.lock().unwrap();
+            state.early.contains_key(&source.key(0))
+        };
+        fixture.fetcher.state.lock().unwrap().early.clear();
+        for name in &names[..12] {
+            fixture.read(name, 0, 3000);
+        }
+        fixture.wait_until("early checks", || checked(20));
         fixture.finish();
     }
 

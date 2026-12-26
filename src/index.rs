@@ -63,8 +63,8 @@ pub struct Entry {
     pub parent: i64,
     pub item: Item,
     pub listed: i64,
-    /// Goes up when the NAS reports a change to this file, because its size and date may still
-    /// be the same.
+    /// Goes up with every change to this file, because its size and date may still be the same.
+    /// 0 if it was never seen changing.
     pub stamp: i64,
 }
 
@@ -341,7 +341,8 @@ impl Index {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             )?;
             let mut update = tx.prepare_cached(
-                "UPDATE entries SET name=?2,attrs=?3,size=?4,created=?5,accessed=?6,written=?7,changed=?8
+                "UPDATE entries SET name=?2,attrs=?3,size=?4,created=?5,accessed=?6,written=?7,changed=?8,
+                 stamp=CASE WHEN size=?4 AND written=?7 AND changed=?8 THEN stamp ELSE max(stamp+1,?9) END
                  WHERE id=?1",
             )?;
             for item in items {
@@ -361,7 +362,8 @@ impl Index {
                                 item.created as i64,
                                 item.accessed as i64,
                                 item.written as i64,
-                                item.changed as i64
+                                item.changed as i64,
+                                at
                             ])?;
                             changed(item.name, Action::Modified, item.attrs);
                         }
@@ -403,12 +405,13 @@ impl Index {
         self.writer
             .lock()
             .unwrap()
-            .prepare_cached("UPDATE entries SET size=?2,written=?3,changed=?4 WHERE id=?1")?
+            .prepare_cached("UPDATE entries SET size=?2,written=?3,changed=?4,stamp=max(stamp+1,?5) WHERE id=?1")?
             .execute(params![
                 id,
                 version.size as i64,
                 version.written as i64,
-                version.changed as i64
+                version.changed as i64,
+                now()
             ])?;
         *self.totals.lock().unwrap() = None;
         Ok(())
