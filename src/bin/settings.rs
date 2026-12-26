@@ -49,7 +49,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(icon)
-            .with_inner_size([440.0, 490.0])
+            .with_inner_size([440.0, 556.0])
             .with_resizable(false)
             .with_maximize_button(false),
         centered: true,
@@ -232,7 +232,11 @@ impl App {
                 ui.label(format!("{found}. {free} free."));
             }
             State::Offline => {
-                ui.label("You can still browse. Files open again once it's back.");
+                ui.label(if status.cached > 0 {
+                    "You can still browse, and open files kept on this PC."
+                } else {
+                    "You can still browse. Files open again once it's back."
+                });
             }
             State::Error => {
                 ui.label(&status.message);
@@ -281,6 +285,32 @@ impl App {
                     text(ui, &mut self.form.label, "NAS", false)
                 });
             });
+        });
+        field(ui, "Keep recently used files on this PC", |ui| {
+            let limit = |gb: u32| match gb {
+                0 => "Off".to_string(),
+                gb => format!("Up to {gb} GB"),
+            };
+            let mut sizes = vec![0, 5, 10, 20, 50, 100, 200, self.form.cache];
+            sizes.sort_unstable();
+            sizes.dedup();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 32.0;
+                let response = ComboBox::from_id_salt("cache")
+                    .width(140.0)
+                    .selected_text(limit(self.form.cache))
+                    .show_ui(ui, |ui| {
+                        for gb in sizes {
+                            ui.selectable_value(&mut self.form.cache, gb, limit(gb));
+                        }
+                    })
+                    .response;
+                if self.status.cached > 0 {
+                    ui.weak(format!("{} in use", size(self.status.cached)));
+                }
+                response
+            })
+            .inner
         });
         ui.checkbox(&mut self.sign_in, "Sign in with a user name and password");
         if self.sign_in {
