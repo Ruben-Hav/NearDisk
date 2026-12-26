@@ -19,6 +19,29 @@ function Tree([string]$root) {
     } | Sort-Object) -join "`n"
 }
 
+# Asks Windows for a thumbnail, but only if it already made one.
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("F676C15D-596A-4CE2-8234-33996F445DB1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IThumbnailCache {
+    [PreserveSig] int GetThumbnail(IntPtr item, uint size, uint flags, out IntPtr bitmap, IntPtr outFlags, IntPtr id);
+}
+public static class Thumbnails {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid id, out IntPtr item);
+    public static bool Kept(string path) {
+        var id = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+        var cache = Type.GetTypeFromCLSID(new Guid("50EF4544-AC9F-4A8E-B21B-8A26180DB13F"));
+        IntPtr item, bitmap;
+        SHCreateItemFromParsingName(path, IntPtr.Zero, ref id, out item);
+        int result = ((IThumbnailCache)Activator.CreateInstance(cache)).GetThumbnail(item, 256, 1, out bitmap, IntPtr.Zero, IntPtr.Zero);
+        if (bitmap != IntPtr.Zero) Marshal.Release(bitmap);
+        Marshal.Release(item);
+        return result >= 0;
+    }
+}
+'@
+
 $data = "$env:LOCALAPPDATA\NearDisk"
 $source = New-Item -ItemType Directory "$env:RUNNER_TEMP\share"
 foreach ($i in 1..40) {
@@ -47,8 +70,7 @@ Check 'it looks like a local NTFS drive' {
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
 Check 'files are kept on this PC' { (Get-Content "$data\status.json" | ConvertFrom-Json).cached -gt 20MB }
-Check 'thumbnails are prepared by a helper' { (Get-Process neardisk).Count -gt 1 } 60
-Check 'and none are left to do' { (Get-Content "$data\status.json" | ConvertFrom-Json).thumbnails -eq 0 -and (Get-Process neardisk).Count -eq 1 } 60
+Check 'Windows has a thumbnail that nobody asked for' { [Thumbnails]::Kept('N:\picture.png') } 60
 $file = Get-ChildItem $source -Recurse -File -Filter *.bin | Select-Object -Last 1
 $copy = 'N:' + $file.FullName.Substring("$source".Length)
 $date = $file.LastWriteTimeUtc
