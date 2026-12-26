@@ -9,7 +9,8 @@ function Check([string]$what, [scriptblock]$test, [int]$seconds = 30) {
         Start-Sleep -Milliseconds 250
     } while ((Get-Date) -lt $end)
     Get-Content "$data\neardisk.log", "$data\status.json" -ErrorAction SilentlyContinue
-    schtasks /query /tn NearDisk /v /fo list
+    Get-ScheduledTask NearDisk -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo | Out-Host
+    Get-ChildItem "$env:ProgramFiles\NearDisk" -ErrorAction SilentlyContinue | Out-Host
     throw "failed: $what"
 }
 function Tree([string]$root) {
@@ -32,7 +33,7 @@ New-Item -ItemType Directory -Force $data | Out-Null
 
 $setup = Start-Process dist\NearDisk-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
 if ($setup.ExitCode) { throw "Setup failed with code $($setup.ExitCode)" }
-Check 'the scheduled task exists' { schtasks /query /tn NearDisk; $LASTEXITCODE -eq 0 }
+Check 'the scheduled task exists' { Get-ScheduledTask NearDisk }
 Check 'the drive appears' { Test-Path N:\ }
 Check 'it is visible to every program' { -not (Select-String 'without administrator rights' "$data\neardisk.log") }
 Check 'it looks like a local NTFS drive' {
@@ -49,9 +50,9 @@ Check 'writing is refused' { try { [IO.File]::WriteAllText('N:\x.txt', 'x'); $fa
 
 $uninstall = Start-Process "$env:ProgramFiles\NearDisk\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait -PassThru
 if ($uninstall.ExitCode) { throw "Uninstall failed with code $($uninstall.ExitCode)" }
-Check 'everything is removed' {
-    schtasks /query /tn NearDisk 2>$null
-    $LASTEXITCODE -ne 0 -and -not (Test-Path N:\) -and -not (Test-Path "$env:ProgramFiles\NearDisk") -and -not (Test-Path $data)
-}
+Check 'the drive is gone' { -not (Test-Path N:\) }
+Check 'the scheduled task is gone' { -not (Get-ScheduledTask NearDisk -ErrorAction SilentlyContinue) }
+Check 'the programs are gone' { -not (Test-Path "$env:ProgramFiles\NearDisk") }
+Check 'the settings and index are gone' { -not (Test-Path $data) }
 Check 'the files on the share are still there' { (Get-ChildItem $source -Recurse -File).Count -gt 30 }
 exit 0
