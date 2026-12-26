@@ -3,7 +3,8 @@
 use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, ptr};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree,
+        WAIT_OBJECT_0,
     },
     Security::{
         Authorization::{
@@ -12,8 +13,8 @@ use windows_sys::Win32::{
         GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::Threading::{
-        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW,
-        OpenProcessToken, SetEvent, WaitForSingleObject,
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenMutexW,
+        OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
     },
 };
 
@@ -42,6 +43,17 @@ pub fn single_instance(name: &str) -> io::Result<Option<Handle>> {
     let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let handle = Handle(handle);
     Ok((!taken).then_some(handle))
+}
+
+/// Whether a copy that called [`single_instance`] is still there.
+pub fn is_running(name: &str) -> bool {
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(name).as_ptr()) };
+    if handle.is_null() {
+        // One that runs as administrator exists, but may not be opened.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    drop(Handle(handle));
+    true
 }
 
 pub fn create_event(name: Option<&str>) -> io::Result<Handle> {

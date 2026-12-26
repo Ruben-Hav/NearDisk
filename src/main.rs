@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use neardisk::{
+    INSTANCE, STOP,
     config::{self, Config},
     drive::Mount,
     engine::{Engine, join},
@@ -20,9 +21,6 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-const INSTANCE: &str = r"Local\NearDisk";
-const STOP: &str = r"Local\NearDisk-Stop";
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
@@ -42,7 +40,7 @@ fn stop() {
         return;
     }
     let end = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < end && matches!(win::single_instance(INSTANCE), Ok(None)) {
+    while Instant::now() < end && win::is_running(INSTANCE) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
