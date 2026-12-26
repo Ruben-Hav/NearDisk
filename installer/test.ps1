@@ -42,12 +42,33 @@ Check 'it looks like a local NTFS drive' {
 }
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
+Check 'files are kept on this PC' { (Get-Content "$data\status.json" | ConvertFrom-Json).cached -gt 20MB }
+$file = Get-ChildItem $source -Recurse -File | Select-Object -Last 1
+$copy = 'N:' + $file.FullName.Substring("$source".Length)
+$date = $file.LastWriteTimeUtc
+$bytes = [IO.File]::ReadAllBytes($file.FullName)
+$bytes[5000] = $bytes[5000] -bxor 255
+[IO.File]::WriteAllBytes($file.FullName, $bytes)
+[IO.File]::SetLastWriteTimeUtc($file.FullName, $date)
+Check 'an edit that keeps size and date is noticed' { (Get-FileHash $copy).Hash -eq (Get-FileHash $file.FullName).Hash }
+Set-Content "$source\newer.bin" 'replaced'
+Get-FileHash $copy | Out-Null
+Check 'a file can be replaced right after reading it' { Move-Item "$source\newer.bin" $file.FullName -Force; $true } 3
+Check 'the replacement shows up' { (Get-Content $copy) -eq 'replaced' }
 Set-Content "$source\Folder 1\added.txt" 'new'
 Check 'a new file shows up' { (Get-Content 'N:\Folder 1\added.txt') -eq 'new' }
 Remove-Item "$source\Folder 2" -Recurse
 Check 'a removed folder disappears' { -not (Test-Path 'N:\Folder 2') }
+$tree = Tree N:\
+Check 'everything was read' { $tree -eq (Tree "$source") }
+Stop-Service LanmanServer -Force
+Check 'kept files open without the server' { (Tree N:\) -eq $tree }
+Start-Service LanmanServer
+Set-Content "$source\back.txt" 'back'
+Check 'it goes on when the server is back' { (Get-Content N:\back.txt) -eq 'back' } 90
 Check 'writing is refused' { try { [IO.File]::WriteAllText('N:\x.txt', 'x'); $false } catch { $true } }
 
+Get-Content "$data\neardisk.log"
 $uninstall = Start-Process "$env:ProgramFiles\NearDisk\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait -PassThru
 if ($uninstall.ExitCode) { throw "Uninstall failed with code $($uninstall.ExitCode)" }
 Check 'the drive is gone' { -not (Test-Path N:\) }

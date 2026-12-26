@@ -4,7 +4,7 @@
 
 Use a network share as a fast, normal-looking local drive on Windows.
 
-Windows asks your NAS about every folder and file, one at a time. NearDisk keeps its own index of the share, so folders open right away, and Windows treats the drive as local.
+Windows asks your NAS about every folder and file, one at a time. NearDisk keeps its own index of the share, so folders open right away. It gets files in parallel, keeps the ones you used recently on your PC, and Windows treats the drive as local.
 
 <img src="assets/screenshot.png" width="360" alt="The NearDisk window">
 
@@ -22,14 +22,16 @@ The first index is built in the background. You can use the drive in the meantim
 ## Good to know
 
 - Changes made elsewhere show up within seconds if the NAS reports them. Otherwise a folder is checked when you open it.
+- Recently used files take up to 20 GB on your PC. You can change that or turn it off. They also open when the NAS is off.
+- Before using such a copy, NearDisk asks the NAS if the file is still the same. An edit that keeps both size and date can be missed if it's made while NearDisk isn't running.
 - Only you, administrators and Windows itself can open the drive.
-- Settings and the index are in `%LOCALAPPDATA%\NearDisk`. Passwords stay in Windows Credential Manager.
+- Settings are in `%LOCALAPPDATA%\NearDisk`, the index and copies in `NearDiskCache` below that. Let your backup program skip `NearDiskCache`. Passwords stay in Windows Credential Manager.
 - NearDisk sends nothing to anyone but your NAS.
 
 ## Planned
 
 - [x] Index and read-only drive
-- [ ] Cache and parallel reading
+- [x] Cache and parallel reading
 - [ ] Safe writing
 - [ ] Faster uploads of many small files
 

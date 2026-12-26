@@ -704,8 +704,9 @@ impl Fetcher {
                     let _ = self.read_early(&source);
                 }
                 Job::Hold(source) => {
-                    if !source.closed.load(Relaxed) {
-                        let _ = self.open(&source);
+                    if !source.closed.load(Relaxed) && self.open(&source).is_err() {
+                        // Try again with the next read.
+                        source.held.store(false, Relaxed);
                     }
                 }
             }
@@ -1022,8 +1023,12 @@ mod tests {
             file.open(fixture.share("a.exe")).is_ok()
         };
         fixture.wait_until("closed", is_free);
-        fixture.fetcher.read(&program, &mut [0; 100], 0).unwrap();
-        fixture.wait_until("kept open", || !is_free());
+        // Looking whether it's free can get in the way of opening it, so it may take a few reads.
+        fixture.wait_until("kept open", || {
+            fixture.fetcher.read(&program, &mut [0; 100], 0).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            !is_free()
+        });
         drop(program);
         fixture.wait_until("closed again", is_free);
         fixture.finish();
