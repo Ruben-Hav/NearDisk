@@ -29,6 +29,9 @@ const CRAWLERS_WHILE_BUSY: usize = 1;
 const RECHECK_AFTER: i64 = 10_000;
 /// Every folder is re-read at least this often (ms).
 const RESCAN_AFTER: i64 = 6 * 3600 * 1000;
+/// Windows may answer from its own SMB cache for 10 seconds, and the NAS can't clear that. After
+/// a reported change, a folder is read once more when that time has passed.
+const CONFIRM_AFTER: Duration = Duration::from_secs(11);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 const MAX_NOTES: usize = 10_000;
 
@@ -40,10 +43,17 @@ pub struct Note {
     pub directory: bool,
 }
 
+/// A folder to read at a set time.
+struct Soon {
+    due: Instant,
+    folder: i64,
+    /// Read it again after [`CONFIRM_AFTER`].
+    confirm: bool,
+}
+
 #[derive(Default)]
 struct Queue {
-    /// Folders to read soon, with the time they are due.
-    soon: Vec<(Instant, i64)>,
+    soon: Vec<Soon>,
     /// Folders to read when there is nothing better to do.
     later: VecDeque<i64>,
     /// `later` holds folders that were read before, so there is no hurry.
@@ -70,7 +80,7 @@ pub struct Engine {
 }
 
 enum Job {
-    Soon(i64),
+    Soon(i64, bool),
     Crawl(i64),
     Rescan(i64),
 }
@@ -174,11 +184,24 @@ impl Engine {
     }
 
     pub fn read_soon(&self, folder: i64, delay: Duration) {
+        self.queue_read(folder, delay, false);
+    }
+
+    fn queue_read(&self, folder: i64, delay: Duration, confirm: bool) {
+        let due = Instant::now() + delay;
         let mut queue = self.queue.lock().unwrap();
-        if !queue.soon.iter().any(|(_, id)| *id == folder) {
-            queue.soon.push((Instant::now() + delay, folder));
-            self.changed.notify_all();
+        if let Some(soon) = queue.soon.iter_mut().find(|s| s.folder == folder) {
+            soon.due = soon.due.min(due);
+            soon.confirm |= confirm;
+        } else {
+            queue.soon.push(Soon {
+                due,
+                folder,
+                confirm,
+            });
         }
+        drop(queue);
+        self.changed.notify_all();
     }
 
     /// Reads one folder from the NAS into the index. Waits if another thread is already on it.
@@ -269,8 +292,11 @@ impl Engine {
 
     fn work(&self, number: usize) {
         while let Some(job) = self.next_job(number) {
-            let (Job::Soon(folder) | Job::Crawl(folder) | Job::Rescan(folder)) = job;
+            let (Job::Soon(folder, _) | Job::Crawl(folder) | Job::Rescan(folder)) = job;
             let failed = self.read_folder(folder).is_err();
+            if matches!(job, Job::Soon(_, true)) {
+                self.read_soon(folder, CONFIRM_AFTER);
+            }
             // Rescans are not urgent, and a failing NAS should not be hammered.
             if failed || matches!(job, Job::Rescan(_)) {
                 self.pause(Duration::from_millis(200));
@@ -290,11 +316,12 @@ impl Engine {
                 let ready = queue
                     .soon
                     .iter()
-                    .position(|(due, id)| *due <= time && !queue.busy.contains(id));
+                    .position(|s| s.due <= time && !queue.busy.contains(&s.folder));
                 if let Some(at) = ready {
-                    return Some(Job::Soon(queue.soon.remove(at).1));
+                    let soon = queue.soon.remove(at);
+                    return Some(Job::Soon(soon.folder, soon.confirm));
                 }
-                if let Some(due) = queue.soon.iter().map(|(due, _)| *due).min() {
+                if let Some(due) = queue.soon.iter().map(|s| s.due).min() {
                     sleep = sleep.min(due.saturating_duration_since(time));
                 }
                 if let Some(folder) = self.next_background(number, &mut queue) {
@@ -385,10 +412,8 @@ impl Engine {
         if entry.listed != 0 {
             // Changes come in bursts; read a folder once for many of them.
             let recent = now() - entry.listed < 2000;
-            self.read_soon(
-                folder,
-                Duration::from_millis(if recent { 1000 } else { 250 }),
-            );
+            let delay = Duration::from_millis(if recent { 1000 } else { 250 });
+            self.queue_read(folder, delay, true);
         }
     }
 
@@ -526,6 +551,17 @@ mod tests {
         fixture.wait_until("removed folder", || engine.find(r"\a\b").is_err());
         assert_eq!(engine.index.totals().unwrap().files, 1);
         drop(engine);
+        fixture.finish();
+    }
+
+    #[test]
+    fn urgent_reads_move_up_and_changes_are_confirmed() {
+        let fixture = Fixture::new("queue");
+        let engine = &fixture.engine;
+        engine.queue_read(ROOT, Duration::from_secs(60), true);
+        engine.read_soon(ROOT, Duration::ZERO);
+        assert!(matches!(engine.next_job(0), Some(Job::Soon(ROOT, true))));
+        assert!(engine.queue.lock().unwrap().soon.is_empty());
         fixture.finish();
     }
 
