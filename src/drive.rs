@@ -442,6 +442,9 @@ impl Mount {
             .persistent_acls(true)
             .read_only_volume(true)
             .post_cleanup_when_modified_only(true)
+            // Windows holds on to a file after the last program closed it. Until it lets go, the
+            // file stays open on the NAS, and nobody can replace or delete it there.
+            .flush_and_purge_on_cleanup(true)
             .pass_query_directory_filename(true);
         let options = FileSystemParams {
             use_dir_info_by_name: true,
