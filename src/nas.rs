@@ -5,9 +5,10 @@ use crate::{
     win::{Handle, create_event, wide},
 };
 use std::{
+    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     io,
     net::{TcpStream, ToSocketAddrs},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr,
     time::Duration,
 };
@@ -64,8 +65,65 @@ pub fn explain(error: &io::Error) -> String {
     }
 }
 
-fn time(value: FILETIME) -> u64 {
-    u64::from(value.dwHighDateTime) << 32 | u64::from(value.dwLowDateTime)
+/// What a file looked like at some moment. Any edit changes at least one of these. The change
+/// time is kept by the NAS itself, so it also gives away programs that put the old date back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub size: u64,
+    pub written: u64,
+    pub changed: u64,
+}
+
+/// Memory for one block of a file, aligned the way unbuffered reads need it.
+pub struct Buffer {
+    data: *mut u8,
+    layout: Layout,
+    /// How much of it is filled.
+    length: usize,
+}
+// SAFETY: it owns its memory, like a Vec.
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
+impl Buffer {
+    const ALIGN: usize = 4096;
+
+    pub fn new(length: usize) -> Self {
+        let size = length.max(1).next_multiple_of(Self::ALIGN);
+        let layout = Layout::from_size_align(size, Self::ALIGN).expect("a valid size");
+        // SAFETY: the size is not zero.
+        let data = unsafe { alloc_zeroed(layout) };
+        if data.is_null() {
+            handle_alloc_error(layout);
+        }
+        Self {
+            data,
+            layout,
+            length,
+        }
+    }
+}
+
+impl std::ops::Deref for Buffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `length` never exceeds the initialized allocation.
+        unsafe { std::slice::from_raw_parts(self.data, self.length) }
+    }
+}
+
+impl std::ops::DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`.
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.length) }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { dealloc(self.data, self.layout) };
+    }
 }
 
 impl Nas {
@@ -94,52 +152,25 @@ impl Nas {
     /// Reads a whole folder with names, sizes and dates in as few round trips as possible.
     /// Any error means the listing is incomplete and must not be used.
     pub fn list(&self, relative: &str) -> io::Result<Vec<Item>> {
-        struct Search(HANDLE);
-        impl Drop for Search {
-            fn drop(&mut self) {
-                unsafe { FindClose(self.0) };
-            }
-        }
-        let pattern = wide(self.path(relative).join("*"));
-        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-        let search = unsafe {
-            FindFirstFileExW(
-                pattern.as_ptr(),
-                FindExInfoBasic,
-                (&raw mut data).cast(),
-                FindExSearchNameMatch,
-                ptr::null(),
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        };
-        if search == INVALID_HANDLE_VALUE {
-            let error = io::Error::last_os_error();
-            // An empty drive root has no "." entry and reports "not found" instead.
-            if relative.is_empty() && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-                return Ok(vec![]);
-            }
-            return Err(error);
-        }
-        let search = Search(search);
+        let folder = open(
+            &self.path(relative),
+            FILE_LIST_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )?;
+        // u64 because the records must be aligned.
+        let mut buffer = vec![0u64; 128 * 1024 / 8];
         let mut items = Vec::new();
         loop {
-            let length = data.cFileName.iter().position(|&c| c == 0);
-            let name = &data.cFileName[..length.unwrap_or(data.cFileName.len())];
-            // Names that are not valid Unicode cannot be stored, and are left out.
-            if let Ok(name) = String::from_utf16(name)
-                && name != "."
-                && name != ".."
-            {
-                items.push(Item {
-                    name,
-                    attrs: data.dwFileAttributes,
-                    size: u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow),
-                    created: time(data.ftCreationTime),
-                    accessed: time(data.ftLastAccessTime),
-                    written: time(data.ftLastWriteTime),
-                });
-            }
-            if unsafe { FindNextFileW(search.0, &mut data) } == 0 {
+            // SAFETY: the buffer has the size that is passed along.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    folder.0,
+                    FileFullDirectoryInfo,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(&buffer[..]) as u32,
+                )
+            };
+            if ok == 0 {
                 let error = io::Error::last_os_error();
                 return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
                     Ok(items)
@@ -147,19 +178,53 @@ impl Nas {
                     Err(error)
                 };
             }
+            let mut at = 0;
+            loop {
+                const HEADER: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+                let left = size_of_val(&buffer[..]) - at;
+                if left < size_of::<FILE_FULL_DIR_INFO>() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                // SAFETY: Windows filled in a chain of aligned records, and both the header and
+                // the name are checked to lie inside the buffer.
+                let (info, name) = unsafe {
+                    let start = buffer.as_ptr().cast::<u8>().add(at);
+                    let info = start.cast::<FILE_FULL_DIR_INFO>().read_unaligned();
+                    if info.FileNameLength as usize > left - HEADER {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let name = std::slice::from_raw_parts(
+                        start.add(HEADER).cast::<u16>(),
+                        info.FileNameLength as usize / 2,
+                    );
+                    (info, String::from_utf16(name))
+                };
+                // Names that are not valid Unicode cannot be stored, and are left out.
+                if let Ok(name) = name
+                    && name != "."
+                    && name != ".."
+                {
+                    items.push(Item {
+                        name,
+                        attrs: info.FileAttributes,
+                        size: info.EndOfFile as u64,
+                        created: info.CreationTime as u64,
+                        accessed: info.LastAccessTime as u64,
+                        written: info.LastWriteTime as u64,
+                        changed: info.ChangeTime as u64,
+                    });
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                at += info.NextEntryOffset as usize;
+            }
         }
     }
 
     /// Total and free bytes.
     pub fn space(&self) -> io::Result<(u64, u64)> {
-        let path = wide(self.path(""));
-        let (mut free, mut total) = (0, 0);
-        let ok =
-            unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, ptr::null_mut()) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((total, free))
+        space(&self.path(""))
     }
 
     /// A quick check that does not wait for SMB's own long timeouts.
@@ -172,37 +237,93 @@ impl Nas {
             .is_ok_and(|mut all| all.any(|a| TcpStream::connect_timeout(&a, timeout).is_ok()))
     }
 
+    /// Opens a file for [`NasFile::read_block`], past Windows' own cache: NearDisk has one.
     pub fn open(&self, relative: &str) -> io::Result<NasFile> {
-        let handle = unsafe {
-            CreateFileW(
-                wide(self.path(relative)).as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(NasFile(Handle(handle)))
+        let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING;
+        open(&self.path(relative), GENERIC_READ, flags).map(NasFile)
     }
+
+    /// Opens a file for reading any part of it with [`NasFile::read_at`].
+    pub fn open_buffered(&self, relative: &str) -> io::Result<NasFile> {
+        open(&self.path(relative), GENERIC_READ, FILE_FLAG_OVERLAPPED).map(NasFile)
+    }
+}
+
+fn open(path: &Path, access: u32, flags: u32) -> io::Result<Handle> {
+    let handle = unsafe {
+        CreateFileW(
+            wide(path).as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Handle(handle))
+}
+
+/// Total and free bytes of the disk or share that holds a folder.
+pub fn space(folder: &Path) -> io::Result<(u64, u64)> {
+    let (mut free, mut total) = (0, 0);
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide(folder).as_ptr(),
+            &mut free,
+            &mut total,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((total, free))
 }
 
 /// An open file on the NAS. Reads can overlap, so one slow read doesn't hold up the rest.
 pub struct NasFile(Handle);
 
 impl NasFile {
-    /// Size and last write time.
-    pub fn version(&self) -> io::Result<(u64, u64)> {
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(self.0.0, &mut info) } == 0 {
+    pub fn version(&self) -> io::Result<Version> {
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let mut standard: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: both structures match the kind of information asked for.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.0.0,
+                FileBasicInfo,
+                (&raw mut basic).cast(),
+                size_of_val(&basic) as u32,
+            ) != 0
+                && GetFileInformationByHandleEx(
+                    self.0.0,
+                    FileStandardInfo,
+                    (&raw mut standard).cast(),
+                    size_of_val(&standard) as u32,
+                ) != 0
+        };
+        if !ok {
             return Err(io::Error::last_os_error());
         }
-        let size = u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow);
-        Ok((size, time(info.ftLastWriteTime)))
+        Ok(Version {
+            size: standard.EndOfFile as u64,
+            written: basic.LastWriteTime as u64,
+            changed: basic.ChangeTime as u64,
+        })
+    }
+
+    /// Reads `length` bytes at an offset that is a multiple of 4096. Returns fewer at the end.
+    pub fn read_block(&self, offset: u64, length: usize) -> io::Result<Buffer> {
+        let mut buffer = Buffer::new(length);
+        // Whole sectors only, so this may read a little more than was asked for.
+        buffer.length = buffer.layout.size();
+        let read = self.read_at(&mut buffer, offset)?;
+        buffer.length = read.min(length);
+        Ok(buffer)
     }
 
     /// Returns 0 at the end of the file.
@@ -274,12 +395,18 @@ mod tests {
         assert!(nas.list("sub").unwrap().is_empty());
         assert!(nas.list("missing").is_err());
 
+        // The folder and the open file must agree, or nothing would ever be cached.
         let file = nas.open("data.bin").unwrap();
-        assert_eq!(file.version().unwrap(), (256, items[0].written));
+        assert_eq!(file.version().unwrap(), items[0].version());
+        assert_eq!(file.read_block(0, 100).unwrap().len(), 100);
+        assert_eq!(file.read_block(0, 9999).unwrap()[..3], [0, 1, 2]);
+        assert_eq!(file.read_block(0, 9999).unwrap().len(), 256);
+        assert_eq!(file.read_block(4096, 10).unwrap().len(), 0);
+
+        let file = nas.open_buffered("data.bin").unwrap();
         let mut buffer = [0; 100];
         assert_eq!(file.read_at(&mut buffer, 200).unwrap(), 56);
         assert_eq!(buffer[..3], [200, 201, 202]);
-        assert_eq!(file.read_at(&mut buffer, 256).unwrap(), 0);
         assert_eq!(file.read_at(&mut buffer, 9999).unwrap(), 0);
         drop(file);
         std::fs::remove_dir_all(folder).unwrap();

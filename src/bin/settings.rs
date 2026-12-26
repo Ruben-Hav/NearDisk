@@ -6,8 +6,9 @@ use eframe::egui::{
     Layout, Margin, ProgressBar, RichText, TextEdit, Theme, Ui, Vec2,
 };
 use neardisk::{
-    INSTANCE, VERSION,
+    VERSION,
     config::Config,
+    instance_name,
     nas::{Nas, explain},
     signin::sign_in,
     status::{State, Status},
@@ -34,7 +35,7 @@ const BAD: Color32 = Color32::from_rgb(208, 62, 56);
 
 fn main() -> eframe::Result {
     // Show the window that is already open instead of a second one.
-    let instance = win::single_instance(r"Local\NearDisk-Settings");
+    let instance = win::single_instance(&(instance_name() + "-Settings"));
     if matches!(instance, Ok(None)) {
         unsafe {
             let window = FindWindowW(std::ptr::null(), win::wide(TITLE).as_ptr());
@@ -106,7 +107,7 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         if Instant::now() >= self.next_poll {
             self.next_poll = Instant::now() + Duration::from_millis(500);
-            self.running = win::is_running(INSTANCE);
+            self.running = win::is_running(&instance_name());
             if let Some(status) = Status::load() {
                 self.status = status;
             }
@@ -153,7 +154,7 @@ impl App {
     fn apply(&mut self, mut config: Config) {
         config.enabled = true;
         self.save(config);
-        if !win::is_running(INSTANCE) {
+        if !win::is_running(&instance_name()) {
             self.start();
         }
     }

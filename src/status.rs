@@ -30,6 +30,8 @@ pub struct Status {
     /// Folders the index has not read yet.
     pub remaining: u64,
     pub bytes: u64,
+    /// Bytes of file contents kept on this PC.
+    pub cached: u64,
     pub total_space: u64,
     pub free_space: u64,
     /// Seconds since 1970. An old value means the background app is not running.

@@ -5,14 +5,16 @@
 
 use anyhow::Result;
 use neardisk::{
-    INSTANCE, STOP,
+    cache::Cache,
     config::{self, Config},
     drive::Mount,
     engine::{Engine, join},
+    fetch::Fetcher,
     index::Index,
+    instance_name,
     nas::Nas,
     status::{State, Status},
-    win,
+    stop_name, win,
 };
 use std::{
     fs,
@@ -36,11 +38,11 @@ fn main() {
 
 /// Asks a running copy to stop and waits until it has, for updates and uninstalling.
 fn stop() {
-    if win::signal_event(STOP).is_err() {
+    if win::signal_event(&stop_name()).is_err() {
         return;
     }
     let end = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < end && win::is_running(INSTANCE) {
+    while Instant::now() < end && win::is_running(&instance_name()) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -66,14 +68,27 @@ struct Running {
     config: Config,
     mount: Option<Mount>,
     engine: Arc<Engine>,
+    fetcher: Arc<Fetcher>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Running {
     fn start(config: Config) -> Result<Self> {
-        let index = Index::open(&config::data_dir().join("index.db"), &config.share)?;
+        // Version 0.1 kept its index here.
+        for old in ["index.db", "index.db-wal", "index.db-shm"] {
+            let _ = fs::remove_file(config::data_dir().join(old));
+        }
+        let folder = config::cache_dir();
+        let index = Index::open(&folder.join("index.db"), &config.share)?;
+        let limit = u64::from(config.cache) << 30;
+        // Without the cache, the drive still works.
+        let cache = Cache::open(folder, limit, &index)
+            .inspect_err(|error| log(&format!("open the cache: {error:#}")))
+            .ok()
+            .filter(|_| limit > 0);
         let engine = Engine::new(index, Nas::new(&config.share));
-        let mount = Mount::new(&config, engine.clone())?;
+        let fetcher = Fetcher::new(engine.clone(), cache);
+        let mount = Mount::new(&config, engine.clone(), fetcher.clone())?;
         log(&format!(
             "drive {}: started{}",
             config.letter,
@@ -83,11 +98,13 @@ impl Running {
                 " without administrator rights, so programs run as administrator can't see it"
             }
         ));
-        let threads = engine.start();
+        let mut threads = engine.start();
+        threads.extend(fetcher.start());
         Ok(Self {
             config,
             mount: Some(mount),
             engine,
+            fetcher,
             threads,
         })
     }
@@ -95,6 +112,7 @@ impl Running {
     fn stop(mut self) {
         self.mount = None;
         self.engine.stop();
+        self.fetcher.stop();
         if let Err(error) = join(self.threads, Duration::from_secs(5)) {
             log(&format!("stopping: {error}"));
         }
@@ -118,6 +136,7 @@ impl Running {
             folders: totals.folders,
             remaining: totals.unlisted,
             bytes: totals.bytes,
+            cached: self.fetcher.cached(),
             total_space,
             free_space,
             ..Status::default()
@@ -127,10 +146,10 @@ impl Running {
 
 fn run() -> Result<()> {
     fs::create_dir_all(config::data_dir())?;
-    let Some(_instance) = win::single_instance(INSTANCE)? else {
+    let Some(_instance) = win::single_instance(&instance_name())? else {
         return Ok(());
     };
-    let stop = win::create_event(Some(STOP))?;
+    let stop = win::create_event(Some(&stop_name()))?;
     let settings_time = || fs::metadata(config::path()).and_then(|m| m.modified()).ok();
     let mut running: Option<Running> = None;
     let mut problem = String::new();

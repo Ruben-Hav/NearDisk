@@ -1,20 +1,14 @@
-//! The drive Windows sees. Names, sizes and dates come from the index; contents from the NAS.
+//! The drive Windows sees. Names, sizes and dates come from the index; contents from [`Fetcher`].
 
 use crate::{
     config::Config,
     engine::Engine,
+    fetch::{Fetcher, Reader},
     index::{Action, DIRECTORY, Entry, REPARSE},
-    nas::{NasFile, is_offline},
     win,
 };
 use anyhow::{Context, Result, anyhow};
-use std::{
-    ffi::c_void,
-    io,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{ffi::c_void, io, path::PathBuf, sync::Arc};
 use windows_sys::Win32::{
     Foundation::{
         STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -42,13 +36,15 @@ use winfsp::{
 const CLUSTER: u64 = 4096;
 /// Attributes passed through as the NAS reports them.
 const ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | DIRECTORY | 0x20 | 0x100 | 0x2000;
-const THREADS: u32 = 16;
+/// Enough that programs waiting for the NAS don't hold up those that are not.
+const THREADS: u32 = 32;
 const NOTIFY_EVERY: u32 = 250;
 
 type FspResult<T> = winfsp::Result<T>;
 
 pub struct Drive {
     engine: Arc<Engine>,
+    fetcher: Arc<Fetcher>,
     security: Vec<u8>,
     label: String,
 }
@@ -57,9 +53,9 @@ pub struct Drive {
 pub struct Open {
     entry: Entry,
     path: String,
-    /// Opened on the NAS when something is first read, not before: Windows opens many files
-    /// only to look at them.
-    file: Mutex<Option<Arc<NasFile>>>,
+    /// Nothing is opened on the NAS until something is read: Windows opens many files only to
+    /// look at them.
+    reader: Reader,
 }
 
 /// The answer to every kind of write.
@@ -90,7 +86,7 @@ fn describe(entry: &Entry, info: &mut FileInfo) {
     info.creation_time = item.created;
     info.last_access_time = item.accessed;
     info.last_write_time = item.written;
-    info.change_time = item.written;
+    info.change_time = item.changed;
     info.index_number = entry.id as u64;
     info.hard_links = 0;
     info.ea_size = 0;
@@ -119,26 +115,6 @@ impl Drive {
             }
         }
         Ok(self.security.len() as u64)
-    }
-
-    fn contents(&self, open: &Open) -> io::Result<Arc<NasFile>> {
-        let mut slot = open.file.lock().unwrap();
-        if let Some(file) = &*slot {
-            return Ok(file.clone());
-        }
-        if !self.engine.online() {
-            return Err(io::Error::from_raw_os_error(1232)); // host unreachable
-        }
-        let relative = open.path.trim_start_matches('\\');
-        let file = Arc::new(self.engine.nas.open(relative).inspect_err(|_| {
-            self.engine.read_soon(open.entry.parent, Duration::ZERO);
-        })?);
-        if file.version()? != (open.entry.item.size, open.entry.item.written) {
-            // The file changed since it was indexed. Correct what Windows shows.
-            self.engine.read_soon(open.entry.parent, Duration::ZERO);
-        }
-        *slot = Some(file.clone());
-        Ok(file)
     }
 }
 
@@ -180,6 +156,7 @@ impl FileSystemContext for Drive {
             .ok()
             .flatten()
             .ok_or(FspError::WIN32(2))?;
+        let reader = Reader::new(entry.clone(), path.clone());
         let path = format!("\\{path}");
         describe(&entry, info.as_mut());
         // The name as stored on the NAS, whatever case the program used.
@@ -187,7 +164,7 @@ impl FileSystemContext for Drive {
         Ok(Open {
             entry,
             path,
-            file: Mutex::default(),
+            reader,
         })
     }
 
@@ -214,15 +191,8 @@ impl FileSystemContext for Drive {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY));
         }
         let read = self
-            .contents(open)
-            .and_then(|file| file.read_at(buffer, offset))
-            .inspect_err(|error| {
-                self.engine.report(error);
-                if is_offline(error) {
-                    // Try a fresh connection next time.
-                    *open.file.lock().unwrap() = None;
-                }
-            })
+            .fetcher
+            .read(&open.reader, buffer, offset)
             .map_err(fail)?;
         if read == 0 && !buffer.is_empty() {
             return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
@@ -441,7 +411,7 @@ pub struct Mount {
 }
 
 impl Mount {
-    pub fn new(config: &Config, engine: Arc<Engine>) -> Result<Self> {
+    pub fn new(config: &Config, engine: Arc<Engine>, fetcher: Arc<Fetcher>) -> Result<Self> {
         load_winfsp()?;
         let user = win::current_user_sid().context("look up the current user")?;
         // Only this user, administrators and Windows itself may use the drive, because
@@ -479,6 +449,7 @@ impl Mount {
         };
         let drive = Drive {
             engine,
+            fetcher,
             security,
             label: config.label.clone(),
         };

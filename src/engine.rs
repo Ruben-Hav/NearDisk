@@ -5,7 +5,7 @@
 
 use crate::{
     index::{Action, Entry, Index, ROOT, now},
-    nas::{Nas, is_offline},
+    nas::{Nas, Version, is_offline},
     watch::{Event, watch},
 };
 use anyhow::Result;
@@ -139,6 +139,11 @@ impl Engine {
         self.online.load(Relaxed)
     }
 
+    #[cfg(test)]
+    pub fn set_online(&self, online: bool) {
+        self.online.store(online, Relaxed);
+    }
+
     pub fn has_notes(&self) -> bool {
         !self.notes.lock().unwrap().is_empty()
     }
@@ -149,7 +154,7 @@ impl Engine {
 
     /// Finds an entry by its path on the drive, reading folders that are not indexed yet.
     pub fn find(&self, path: &str) -> io::Result<Entry> {
-        self.last_use.store(now(), Relaxed);
+        self.used();
         let mut current = self.entry(ROOT)?;
         let mut parts = path.split('\\').filter(|p| !p.is_empty()).peekable();
         while let Some(part) = parts.next() {
@@ -184,7 +189,7 @@ impl Engine {
 
     /// Called when a folder is opened: answer from the index now, and check it in the background.
     pub fn visit(&self, folder: &Entry) -> io::Result<()> {
-        self.last_use.store(now(), Relaxed);
+        self.used();
         // The caller's copy may be from before the folder was read.
         if folder.listed == 0 && self.entry(folder.id)?.listed == 0 {
             return self.read_folder(folder.id);
@@ -196,6 +201,48 @@ impl Engine {
     fn recheck(&self, folder: &Entry) {
         if now() - folder.listed > RECHECK_AFTER {
             self.queue_read(folder.id, Duration::ZERO, true, false);
+        }
+    }
+
+    /// The user is busy, so background work should hold back.
+    pub fn used(&self) {
+        self.last_use.store(now(), Relaxed);
+    }
+
+    /// Whether a folder was read from the NAS in the last `millis`.
+    pub fn is_fresh(&self, folder: i64, millis: i64) -> bool {
+        self.entry(folder)
+            .is_ok_and(|entry| now() - entry.listed <= millis)
+    }
+
+    /// Reads a folder from the NAS now.
+    pub fn refresh(&self, folder: i64) -> io::Result<()> {
+        self.read_folder(folder)
+    }
+
+    /// Checks a folder in the background, if that wasn't done just now.
+    pub fn recheck_folder(&self, folder: i64) {
+        if let Ok(folder) = self.entry(folder) {
+            self.recheck(&folder);
+        }
+    }
+
+    /// Opening a file showed that it is another version than the index says.
+    pub fn correct(&self, entry: &Entry, version: Version) {
+        let _ = self.index.set_version(entry.id, version);
+        if let Ok(Some(path)) = self.index.path_of(entry.id) {
+            self.note(Note {
+                path: format!("\\{path}"),
+                action: Action::Modified,
+                directory: false,
+            });
+        }
+    }
+
+    fn note(&self, note: Note) {
+        let mut notes = self.notes.lock().unwrap();
+        if notes.len() < MAX_NOTES {
+            notes.push(note);
         }
     }
 
@@ -298,15 +345,12 @@ impl Engine {
             } else {
                 format!("\\{path}\\")
             };
-            let mut notes = self.notes.lock().unwrap();
             for change in changes {
-                if notes.len() < MAX_NOTES {
-                    notes.push(Note {
-                        path: format!("{prefix}{}", change.name),
-                        action: change.action,
-                        directory: change.directory,
-                    });
-                }
+                self.note(Note {
+                    path: format!("{prefix}{}", change.name),
+                    action: change.action,
+                    directory: change.directory,
+                });
             }
         }
         Ok(new_folders)

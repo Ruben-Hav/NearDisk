@@ -13,6 +13,8 @@ pub struct Config {
     pub letter: char,
     /// The drive's name in Explorer.
     pub label: String,
+    /// How much file contents to keep on this PC, in GB. 0 keeps nothing.
+    pub cache: u32,
     pub enabled: bool,
 }
 
@@ -22,6 +24,7 @@ impl Default for Config {
             share: String::new(),
             letter: 'N',
             label: "NAS".into(),
+            cache: 20,
             enabled: true,
         }
     }
@@ -33,6 +36,12 @@ pub fn data_dir() -> PathBuf {
         || PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("NearDisk"),
         PathBuf::from,
     )
+}
+
+/// Holds everything that can be fetched again. The name is easy to recognize for a backup
+/// program that should skip it.
+pub fn cache_dir() -> PathBuf {
+    data_dir().join("NearDiskCache")
 }
 
 pub fn path() -> PathBuf {
@@ -98,7 +107,7 @@ mod tests {
             share: share.into(),
             letter,
             label: label.into(),
-            enabled: true,
+            ..Config::default()
         }
         .checked()
     }

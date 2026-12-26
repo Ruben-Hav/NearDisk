@@ -1,6 +1,6 @@
 [package]
 name = "neardisk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
@@ -31,6 +31,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.2"
 winfsp = "0.13.3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dependencies.windows-sys]
 version = "0.101"

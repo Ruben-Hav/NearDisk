@@ -2,7 +2,11 @@
 //!
 //! Folders are answered from here, so browsing does not wait for the network.
 //! `listed` is when a folder was last read from the NAS; 0 means never.
+//!
+//! It also knows where cached file contents are. They share a database, so that starting over
+//! with a new index can never leave contents behind that belong to another file.
 
+use crate::nas::Version;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use std::{
@@ -16,8 +20,8 @@ pub const ROOT: i64 = 1;
 pub const DIRECTORY: u32 = 0x10;
 pub const REPARSE: u32 = 0x400;
 /// Raise this when the table layout changes; the index is then rebuilt.
-const SCHEMA: i64 = 1;
-const COLUMNS: &str = "id,parent,name,attrs,size,created,accessed,written,listed";
+const SCHEMA: i64 = 2;
+const COLUMNS: &str = "id,parent,name,attrs,size,created,accessed,written,changed,listed";
 
 /// A file or folder as the NAS reported it. Times are Windows FILETIMEs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +32,29 @@ pub struct Item {
     pub created: u64,
     pub accessed: u64,
     pub written: u64,
+    /// When anything about the file last changed, kept by the NAS itself.
+    pub changed: u64,
+}
+
+impl Item {
+    pub fn version(&self) -> Version {
+        Version {
+            size: self.size,
+            written: self.written,
+            changed: self.changed,
+        }
+    }
+}
+
+/// Where a cached block is: in which file of the cache, and what it should look like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// Identifies the version of the file it belongs to.
+    pub tag: i64,
+    pub segment: u32,
+    pub offset: u64,
+    pub length: u32,
+    pub checksum: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -97,8 +124,9 @@ fn entry(row: &Row) -> rusqlite::Result<Entry> {
             created: row.get::<_, i64>(5)? as u64,
             accessed: row.get::<_, i64>(6)? as u64,
             written: row.get::<_, i64>(7)? as u64,
+            changed: row.get::<_, i64>(8)? as u64,
         },
-        listed: row.get(8)?,
+        listed: row.get(9)?,
     })
 }
 
@@ -120,16 +148,24 @@ impl Index {
             .query_row("SELECT value FROM meta WHERE key='index'", [], |r| r.get(0))
             .optional()?;
         if known.as_deref() != Some(&key) {
-            db.execute_batch("DROP TABLE IF EXISTS entries; DELETE FROM meta;")?;
+            db.execute_batch(
+                "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS blocks; DELETE FROM meta;",
+            )?;
         }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries(
-               id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, fold TEXT NOT NULL, name TEXT NOT NULL,
+               id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER NOT NULL, fold TEXT NOT NULL, name TEXT NOT NULL,
                attrs INTEGER NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,
-               accessed INTEGER NOT NULL, written INTEGER NOT NULL, listed INTEGER NOT NULL DEFAULT 0);
+               accessed INTEGER NOT NULL, written INTEGER NOT NULL, changed INTEGER NOT NULL,
+               listed INTEGER NOT NULL DEFAULT 0);
              CREATE UNIQUE INDEX IF NOT EXISTS entries_lookup ON entries(parent, fold);
              CREATE INDEX IF NOT EXISTS entries_age ON entries(listed) WHERE attrs & 16;
-             INSERT OR IGNORE INTO entries VALUES(1,0,'','',16,0,0,0,0,0);",
+             INSERT OR IGNORE INTO entries VALUES(1,0,'','',16,0,0,0,0,0,0);
+             CREATE TABLE IF NOT EXISTS blocks(
+               file INTEGER NOT NULL, block INTEGER NOT NULL, tag INTEGER NOT NULL,
+               segment INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
+               checksum INTEGER NOT NULL, PRIMARY KEY(file, block)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS blocks_segment ON blocks(segment);",
         )?;
         db.execute("INSERT OR REPLACE INTO meta VALUES('index',?1)", [key])?;
         Ok(Self {
@@ -297,11 +333,12 @@ impl Index {
             .execute(params![folder, at])?;
         {
             let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO entries(parent,fold,name,attrs,size,created,accessed,written)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT OR IGNORE INTO entries(parent,fold,name,attrs,size,created,accessed,written,changed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             )?;
             let mut update = tx.prepare_cached(
-                "UPDATE entries SET name=?2,attrs=?3,size=?4,created=?5,accessed=?6,written=?7 WHERE id=?1",
+                "UPDATE entries SET name=?2,attrs=?3,size=?4,created=?5,accessed=?6,written=?7,changed=?8
+                 WHERE id=?1",
             )?;
             for item in items {
                 let key = fold(&item.name);
@@ -319,7 +356,8 @@ impl Index {
                                 item.size as i64,
                                 item.created as i64,
                                 item.accessed as i64,
-                                item.written as i64
+                                item.written as i64,
+                                item.changed as i64
                             ])?;
                             changed(item.name, Action::Modified, item.attrs);
                         }
@@ -337,7 +375,8 @@ impl Index {
                     item.size as i64,
                     item.created as i64,
                     item.accessed as i64,
-                    item.written as i64
+                    item.written as i64,
+                    item.changed as i64
                 ])?;
                 if added == 1 {
                     changed(item.name, Action::Added, item.attrs);
@@ -353,6 +392,86 @@ impl Index {
             *self.totals.lock().unwrap() = None;
         }
         Ok(changes)
+    }
+
+    /// Corrects one file, after opening it showed that the listing was outdated.
+    pub fn set_version(&self, id: i64, version: Version) -> Result<()> {
+        self.writer
+            .lock()
+            .unwrap()
+            .prepare_cached("UPDATE entries SET size=?2,written=?3,changed=?4 WHERE id=?1")?
+            .execute(params![
+                id,
+                version.size as i64,
+                version.written as i64,
+                version.changed as i64
+            ])?;
+        *self.totals.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// Whether a folder has more than `limit` entries.
+    pub fn is_larger_than(&self, folder: i64, limit: usize) -> Result<bool> {
+        self.read(|db| {
+            db.prepare_cached(
+                "SELECT count(*)>?2 FROM (SELECT 1 FROM entries WHERE parent=?1 LIMIT ?2+1)",
+            )?
+            .query_row(params![folder, limit as i64], |r| r.get(0))
+        })
+    }
+
+    pub fn block(&self, file: i64, block: u32) -> Result<Option<Place>> {
+        self.read(|db| {
+            db.prepare_cached(
+                "SELECT tag,segment,offset,length,checksum FROM blocks WHERE file=?1 AND block=?2",
+            )?
+            .query_row(params![file, block], |r| {
+                Ok(Place {
+                    tag: r.get(0)?,
+                    segment: r.get(1)?,
+                    offset: r.get::<_, i64>(2)? as u64,
+                    length: r.get(3)?,
+                    checksum: r.get(4)?,
+                })
+            })
+            .optional()
+        })
+    }
+
+    pub fn add_blocks(&self, blocks: &[(i64, u32, Place)]) -> Result<()> {
+        let mut db = self.writer.lock().unwrap();
+        let tx = db.transaction()?;
+        {
+            let mut insert =
+                tx.prepare_cached("INSERT OR REPLACE INTO blocks VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+            for (file, block, place) in blocks {
+                insert.execute(params![
+                    file,
+                    block,
+                    place.tag,
+                    place.segment,
+                    place.offset as i64,
+                    place.length,
+                    place.checksum
+                ])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn drop_segment(&self, segment: u32) -> Result<()> {
+        let db = self.writer.lock().unwrap();
+        db.execute("DELETE FROM blocks WHERE segment=?1", [segment])?;
+        Ok(())
+    }
+
+    /// The segments that hold at least one block.
+    pub fn segments(&self) -> Result<Vec<u32>> {
+        self.read(|db| {
+            db.prepare("SELECT DISTINCT segment FROM blocks ORDER BY segment")?
+                .query_map([], |r| r.get(0))?
+                .collect()
+        })
     }
 
     pub fn meta(&self, key: &str) -> Option<String> {
@@ -396,6 +515,7 @@ mod tests {
             created: 1,
             accessed: 1,
             written: 1,
+            changed: 1,
         }
     }
 
