@@ -217,6 +217,7 @@ impl FileSystemContext for Drive {
             .contents(open)
             .and_then(|file| file.read_at(buffer, offset))
             .inspect_err(|error| {
+                self.engine.report(error);
                 if is_offline(error) {
                     // Try a fresh connection next time.
                     *open.file.lock().unwrap() = None;

@@ -86,6 +86,8 @@ pub struct Engine {
     changed: Condvar,
     notes: Mutex<Vec<Note>>,
     online: AtomicBool,
+    /// A request failed as if the NAS is gone, so check that now.
+    doubt: AtomicBool,
     stop: AtomicBool,
     last_use: AtomicI64,
     /// Folders read before this moment may have missed changes.
@@ -107,6 +109,7 @@ impl Engine {
             changed: Condvar::new(),
             notes: Mutex::default(),
             online: AtomicBool::new(true),
+            doubt: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             last_use: AtomicI64::new(0),
             verify_from: AtomicI64::new(now()),
@@ -248,7 +251,7 @@ impl Engine {
                     queue.refill = None;
                 }
             }
-            Err(error) if is_offline(error) => self.online.store(false, Relaxed),
+            Err(error) if is_offline(error) => self.report(error),
             Err(_) => {
                 queue.failed.insert(folder, Instant::now());
             }
@@ -342,7 +345,9 @@ impl Engine {
                     queue.soon.remove(&folder);
                     return Some(Job::Soon(folder, confirm));
                 }
-                if let Some(due) = queue.soon.values().map(|s| s.due).min() {
+                // What is already due but not for this thread is left to the others.
+                let later = queue.soon.values().map(|s| s.due).filter(|due| *due > time);
+                if let Some(due) = later.min() {
                     sleep = sleep.min(due.saturating_duration_since(time));
                 }
                 if let Some(folder) = self.next_background(number, &mut queue) {
@@ -438,31 +443,45 @@ impl Engine {
         }
     }
 
+    /// Called when a request failed, so that a lost connection is noticed right away.
+    pub fn report(&self, error: &io::Error) {
+        if is_offline(error) {
+            self.doubt.store(true, Relaxed);
+        }
+    }
+
     /// Notices a lost or restored connection, and keeps the free space up to date.
     fn monitor(&self) {
-        let mut misses = 0;
+        let mut missed = false;
         let mut space_due = Instant::now();
         while !self.stop.load(Relaxed) {
+            let doubt = self.doubt.swap(false, Relaxed);
             if self.nas.reachable(Duration::from_secs(4)) {
-                misses = 0;
+                missed = false;
                 if !self.online.swap(true, Relaxed) {
                     space_due = Instant::now();
                     self.changed.notify_all();
                 }
                 if space_due <= Instant::now() {
-                    space_due += Duration::from_secs(60);
+                    space_due = Instant::now() + Duration::from_secs(60);
                     if let Ok((total, free)) = self.nas.space() {
                         let _ = self.index.set_meta("space", &format!("{total} {free}"));
                     }
                 }
             } else {
-                misses += 1;
-                if misses >= 2 {
+                // One lost packet is not an outage, unless a request failed as well.
+                if missed || doubt {
                     self.online.store(false, Relaxed);
                 }
+                missed = true;
             }
-            let steady = self.online() && misses == 0;
-            self.pause(Duration::from_secs(if steady { 15 } else { 3 }));
+            // While the NAS answers, look again after 15 seconds or as soon as a request fails.
+            let seconds = if missed { 3 } else { 15 };
+            let next = Instant::now() + Duration::from_secs(seconds);
+            self.pause(Duration::from_secs(1));
+            while Instant::now() < next && !self.stop.load(Relaxed) && !self.doubt.load(Relaxed) {
+                self.pause(Duration::from_millis(250));
+            }
         }
     }
 
