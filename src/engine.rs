@@ -209,24 +209,6 @@ impl Engine {
         self.last_use.store(now(), Relaxed);
     }
 
-    /// Whether a folder was read from the NAS in the last `millis`.
-    pub fn is_fresh(&self, folder: i64, millis: i64) -> bool {
-        self.entry(folder)
-            .is_ok_and(|entry| now() - entry.listed <= millis)
-    }
-
-    /// Reads a folder from the NAS now.
-    pub fn refresh(&self, folder: i64) -> io::Result<()> {
-        self.read_folder(folder)
-    }
-
-    /// Checks a folder in the background, if that wasn't done just now.
-    pub fn recheck_folder(&self, folder: i64) {
-        if let Ok(folder) = self.entry(folder) {
-            self.recheck(&folder);
-        }
-    }
-
     /// Opening a file showed that it is another version than the index says.
     pub fn correct(&self, entry: &Entry, version: Version) {
         let _ = self.index.set_version(entry.id, version);

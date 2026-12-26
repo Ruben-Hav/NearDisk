@@ -424,16 +424,6 @@ impl Index {
         Ok(())
     }
 
-    /// Whether a folder has more than `limit` entries.
-    pub fn is_larger_than(&self, folder: i64, limit: usize) -> Result<bool> {
-        self.read(|db| {
-            db.prepare_cached(
-                "SELECT count(*)>?2 FROM (SELECT 1 FROM entries WHERE parent=?1 LIMIT ?2+1)",
-            )?
-            .query_row(params![folder, limit as i64], |r| r.get(0))
-        })
-    }
-
     pub fn block(&self, file: i64, block: u32) -> Result<Option<Place>> {
         self.read(|db| {
             db.prepare_cached(

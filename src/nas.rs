@@ -243,6 +243,16 @@ impl Nas {
         open(&self.path(relative), GENERIC_READ, flags).map(NasFile)
     }
 
+    /// Asks which version of a file the NAS has. Much faster than opening it for reading,
+    /// because a virus scanner then goes through the whole file first.
+    pub fn version(&self, relative: &str) -> io::Result<Version> {
+        // Without the second one, Windows gives an answer that can be 10 seconds old.
+        let access = FILE_READ_ATTRIBUTES | FILE_READ_EA;
+        open(&self.path(relative), access, 0)
+            .map(NasFile)?
+            .version()
+    }
+
     /// Opens a file for reading any part of it with [`NasFile::read_at`].
     pub fn open_buffered(&self, relative: &str) -> io::Result<NasFile> {
         open(&self.path(relative), GENERIC_READ, FILE_FLAG_OVERLAPPED).map(NasFile)

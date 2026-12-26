@@ -8,7 +8,7 @@ use crate::{
     cache::{BLOCK, Cache, Key, tag},
     engine::Engine,
     index::{Entry, now},
-    nas::{Buffer, NasFile, is_offline},
+    nas::{Buffer, NasFile, Version, is_offline},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -40,16 +40,14 @@ const TOGETHER: Duration = Duration::from_secs(2);
 /// Blocks to keep in memory while files are being read.
 const MEMORY: usize = 64 << 20;
 const FORGET_AFTER: Duration = Duration::from_secs(20);
-/// While a program goes through a folder, one look at that folder is good for this long (ms).
-/// Any other file is checked every time it is opened.
+/// The NAS is asked whether a file is still the same every time it is opened, and again after
+/// this long (ms). For the next files in a folder, that is done early as well.
 const TRUST: i64 = 2_000;
 /// From this many files on, a program is going through a folder.
 const WALK: usize = 3;
 /// VeraCrypt puts the old date back after changing a container. That is noticed while NearDisk
 /// runs, but not afterwards, so these are not kept.
 const KEEPS_DATE: [&str; 2] = [".hc", ".tc"];
-/// Asking about one file is faster than listing a folder larger than this.
-const LARGE_FOLDER: usize = 500;
 
 type Block = Arc<Buffer>;
 
@@ -219,6 +217,8 @@ struct State {
     jobs: VecDeque<Job>,
     files: usize,
     streams: HashMap<i64, Stream>,
+    /// When files that nobody opened yet were checked.
+    early: HashMap<Key, i64>,
     last_use: Option<Instant>,
 }
 
@@ -380,61 +380,57 @@ impl Fetcher {
             // Without the NAS, the cache is the best there is.
             return Ok(());
         }
-        let parent = source.entry.parent;
-        if checked == 0 {
+        let first = checked == 0;
+        if first {
+            let early = self.state.lock().unwrap().early.remove(&source.key(0));
+            if let Some(early) = early.filter(|early| now() - early <= self.trust) {
+                source.checked.store(early, Relaxed);
+                return Ok(());
+            }
             if block.is_some_and(|block| !self.has(source.key(block))) {
                 // It has to be opened on the NAS anyway, and is compared then.
                 return Ok(());
             }
-            if !self.is_walking(parent) || self.is_large(parent) {
-                return match self.open(source) {
-                    Err(Failure::Os(code)) if is_offline(&io::Error::from_raw_os_error(code)) => {
-                        self.engine.report(&io::Error::from_raw_os_error(code));
-                        Ok(())
-                    }
-                    result => result.map(|_| ()),
-                };
-            }
-            if !self.engine.is_fresh(parent, self.trust) {
-                // Checks all files in the folder at once.
-                let _ = self.engine.refresh(parent);
-            }
-        } else {
-            // In use for a while already.
-            let file = source.file.lock().unwrap().clone();
-            match file {
-                Some(file) => self.compare(source, &file)?,
-                None => self.engine.recheck_folder(parent),
-            }
         }
-        source.checked.store(now(), Relaxed);
+        match self.ask(source) {
+            Err(Failure::Os(code)) => {
+                let error = io::Error::from_raw_os_error(code);
+                if is_offline(&error) {
+                    self.engine.report(&error);
+                    return Ok(());
+                }
+                self.engine.read_soon(source.entry.parent, Duration::ZERO);
+                if first {
+                    return Err(Failure::Os(code));
+                }
+                // Like on a local drive, a program that was already reading a file can finish
+                // that when it is deleted.
+                source.checked.store(now(), Relaxed);
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// Asks the NAS whether this is still the current version.
+    fn ask(&self, source: &Source) -> Result<(), Failure> {
+        let time = now();
+        let version = self.engine.nas.version(&source.path)?;
+        self.compare(source, version)?;
+        source.checked.store(time, Relaxed);
+        Ok(())
+    }
+
+    fn compare(&self, source: &Source, version: Version) -> Result<(), Failure> {
+        if version != source.entry.item.version() {
+            self.engine.correct(&source.entry, version);
+            return Err(Failure::Changed);
+        }
+        // Something else can have found out about a change that size and date don't show.
         match self.engine.index.by_id(source.entry.id) {
-            Ok(Some(entry)) if tag(&entry) == source.tag => Ok(()),
-            Ok(None) if checked == 0 => Err(Failure::Os(2)), // file not found
-            Ok(None) => Ok(()),
-            _ => Err(Failure::Changed),
+            Ok(Some(entry)) if tag(&entry) != source.tag => Err(Failure::Changed),
+            _ => Ok(()),
         }
-    }
-
-    /// Compares an open file on the NAS with the version that the index has.
-    fn compare(&self, source: &Source, file: &NasFile) -> Result<(), Failure> {
-        let version = file.version()?;
-        if version == source.entry.item.version() {
-            return Ok(());
-        }
-        self.engine.correct(&source.entry, version);
-        Err(Failure::Changed)
-    }
-
-    fn is_walking(&self, folder: i64) -> bool {
-        let state = self.state.lock().unwrap();
-        let stream = state.streams.get(&folder);
-        stream.is_some_and(|s| s.count >= WALK && s.last.elapsed() < TOGETHER)
-    }
-
-    fn is_large(&self, folder: i64) -> bool {
-        let large = self.engine.index.is_larger_than(folder, LARGE_FOLDER);
-        large.unwrap_or(false)
     }
 
     fn has(&self, key: Key) -> bool {
@@ -640,13 +636,14 @@ impl Fetcher {
         if !self.engine.online() {
             return Err(Failure::Os(1232)); // host unreachable
         }
+        let time = now();
         let file = self.engine.nas.open(&source.path).inspect_err(|_| {
             self.engine.read_soon(source.entry.parent, Duration::ZERO);
         })?;
-        self.compare(source, &file)?;
+        self.compare(source, file.version()?)?;
         let file = Arc::new(file);
         *slot = Some(file.clone());
-        source.checked.store(now(), Relaxed);
+        source.checked.store(time, Relaxed);
         Ok(file)
     }
 
@@ -673,14 +670,7 @@ impl Fetcher {
                     }
                 }
                 Job::File(source) => {
-                    for number in 0..source.blocks() {
-                        if self.stop.load(Relaxed)
-                            || !self.has(source.key(number))
-                                && self.block(&source, number, false).is_err()
-                        {
-                            break;
-                        }
-                    }
+                    let _ = self.read_early(&source);
                 }
             }
             state = self.state.lock().unwrap();
@@ -689,6 +679,28 @@ impl Fetcher {
                 self.work.notify_one();
             }
         }
+    }
+
+    /// Gets a whole file that nobody opened yet, and checks what was already cached.
+    fn read_early(&self, source: &Source) -> Result<(), Failure> {
+        for number in 0..source.blocks() {
+            if self.stop.load(Relaxed) {
+                return Ok(());
+            }
+            if !self.has(source.key(number)) {
+                self.block(source, number, false)?;
+            }
+        }
+        if source.checked.load(Relaxed) == 0 {
+            self.ask(source)?;
+        }
+        let checked = source.checked.load(Relaxed);
+        let mut state = self.state.lock().unwrap();
+        if state.early.len() > 4 * EARLY_FILES {
+            state.early.retain(|_, time| now() - *time <= self.trust);
+        }
+        state.early.insert(source.key(0), checked);
+        Ok(())
     }
 
     /// Writes blocks to the cache, a few at a time.
@@ -940,6 +952,23 @@ mod tests {
         let reader = fixture.open("a");
         fs::remove_file(&path).unwrap();
         assert!(fixture.fetcher.read(&reader, &mut [0; 4], 0).is_err());
+        fixture.finish();
+    }
+
+    #[test]
+    fn cached_files_are_not_opened_for_reading() {
+        let fixture = Fixture::new("scan", -1, &[("a", 3 * BLOCK)]);
+        fixture.read("a", 0, 3 * BLOCK);
+        fixture.wait_until("cached", || (0..3).all(|block| fixture.on_disk("a", block)));
+        fixture.forget_memory();
+        // Nobody can open it for reading like this, but its date can still be looked up.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(fixture.share("a"))
+            .unwrap();
+        assert!(fixture.read("a", 0, 3 * BLOCK) == contents(0, 3 * BLOCK));
+        drop(lock);
         fixture.finish();
     }
 
