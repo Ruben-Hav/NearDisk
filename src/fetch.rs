@@ -1138,10 +1138,14 @@ mod tests {
                 fixture.forget_memory();
             }
             let new = contents(seed, 3 * BLOCK);
-            fs::write(&path, &new).unwrap();
-            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_modified(date).unwrap();
-            drop(file);
+            // Edits within the same millisecond can get the same time, so wait for another one.
+            let version = || fixture.engine.nas.version("a").unwrap();
+            let before = version();
+            while version() == before {
+                fs::write(&path, &new).unwrap();
+                let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_modified(date).unwrap();
+            }
             assert!(fixture.read("a", 0, 3 * BLOCK) == new);
             // A program that has it open all the time gets the new contents too.
             let mut buffer = vec![0; 100];
