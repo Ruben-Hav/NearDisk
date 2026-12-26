@@ -11,7 +11,7 @@ use crate::{
     nas::{Buffer, NasFile, Version, is_offline},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     sync::{
         Arc, Condvar, Mutex,
@@ -23,22 +23,29 @@ use std::{
 };
 
 /// Blocks to read ahead at once. In testing, about 4 MB on the way kept a connection full.
-const THREADS: usize = 16;
-/// More small files than this at once made a NAS slower, not faster.
-const FILES_AT_ONCE: usize = 8;
+const READERS: usize = 16;
+/// Files to open early at once. More than this made a NAS slower, not faster.
+const OPENERS: usize = 8;
+/// Files to ask about at once. That is so little work for a NAS that more is simply faster.
+const CHECKERS: usize = 32;
 /// How far to read ahead in one file.
 const AHEAD: u64 = 8 << 20;
 /// Files up to this size are read as a whole as soon as they are used.
 const WHOLE: u64 = 1 << 20;
-/// Files up to this size are read early when the rest of their folder is being read.
+/// Files up to this size are read early as a whole when a program goes through their folder. Of
+/// larger ones, only the parts that programs start with.
 const EARLY: u64 = 8 << 20;
 /// How much to read ahead in a folder.
-const EARLY_FILES: usize = 32;
-const EARLY_BYTES: u64 = 16 << 20;
+const EARLY_FILES: usize = 64;
+const EARLY_BYTES: u64 = 48 << 20;
+/// How much of a large file to read early at most.
+const EARLY_PART: u64 = 16 << 20;
+/// How many of the next files to ask about, if they are cached already.
+const CHECK_FILES: usize = 32;
 /// Files read shortly after each other belong together.
 const TOGETHER: Duration = Duration::from_secs(2);
 /// Blocks to keep in memory while files are being read.
-const MEMORY: usize = 64 << 20;
+const MEMORY: usize = 128 << 20;
 const FORGET_AFTER: Duration = Duration::from_secs(20);
 /// The NAS is asked whether a file is still the same every time it is opened, and again after
 /// this long (ms). For the next files in a folder, that is done early as well.
@@ -48,6 +55,10 @@ const WALK: usize = 3;
 /// VeraCrypt puts the old date back after changing a container. That is noticed while NearDisk
 /// runs, but not afterwards, so these are not kept.
 const KEEPS_DATE: [&str; 2] = [".hc", ".tc"];
+/// Whoever opens one of these almost always reads all of it.
+const PICTURES: [&str; 12] = [
+    "jpg", "jpeg", "jfif", "png", "heic", "heif", "webp", "avif", "gif", "bmp", "tif", "tiff",
+];
 
 type Block = Arc<Buffer>;
 
@@ -77,11 +88,14 @@ struct Source {
     closed: AtomicBool,
     /// Whether it was requested to be kept open.
     held: AtomicBool,
+    /// Whether this is for a file that nobody opened yet.
+    early: bool,
 }
 
 impl Source {
-    fn new(entry: Entry, path: String) -> Arc<Self> {
+    fn new(entry: Entry, path: String, early: bool) -> Arc<Self> {
         Arc::new(Self {
+            early,
             tag: tag(&entry),
             entry,
             path,
@@ -107,11 +121,28 @@ impl Source {
     fn blocks(&self) -> u32 {
         u32::try_from(self.size().div_ceil(BLOCK as u64)).unwrap_or(u32::MAX)
     }
+
+    /// The blocks to read before anyone opens the file: all of a small one, or the start and the
+    /// end of a large one. `reach` is how much of the last one was read.
+    fn first_parts(&self, reach: f64) -> Vec<u32> {
+        let blocks = self.blocks();
+        if self.size() <= EARLY {
+            return (0..blocks).collect();
+        }
+        let start = (self.size() as f64 * reach).min(EARLY_PART as f64) as u64;
+        let start = (start.div_ceil(BLOCK as u64) as u32).clamp(2, blocks - 2);
+        // The first one is read while the file is opened, and the rest in this order.
+        let mut parts = vec![0, blocks - 1, 1, blocks - 2];
+        parts.extend(2..start);
+        parts
+    }
 }
 
 /// Follows how a program goes through a file.
 #[derive(Default)]
 struct Pattern {
+    /// Where it started reading in order.
+    start: u64,
     /// Where it would continue.
     next: u64,
     /// How much it read in order until now.
@@ -130,6 +161,7 @@ impl Pattern {
             self.next = self.next.max(end);
         } else {
             self.run = 0;
+            self.start = start;
             self.next = end;
             self.ahead = 0;
         }
@@ -139,6 +171,11 @@ impl Pattern {
 
     fn in_order(&self) -> bool {
         self.run > 0
+    }
+
+    /// Whether everything up to here was read, more or less.
+    fn began_at_start(&self) -> bool {
+        self.start <= 4 * BLOCK as u64
     }
 }
 
@@ -198,22 +235,52 @@ enum Cell {
     Ready { data: Block, used: u64 },
 }
 
+/// Files that programs treat the same way: the extension, and whether it is a large one.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Kind(String, bool);
+
+impl Kind {
+    fn of(entry: &Entry) -> Self {
+        let name = &entry.item.name;
+        let extension = name.rsplit_once('.').map_or("", |(_, end)| end);
+        Self(crate::index::fold(extension), entry.item.size > EARLY)
+    }
+
+    fn is_picture(&self) -> bool {
+        PICTURES.contains(&self.0.as_str())
+    }
+}
+
+/// How much was read from the start of large files: of the last one, and the one before.
+#[derive(Clone, Copy, Default)]
+struct Reach {
+    file: i64,
+    now: f64,
+    before: f64,
+}
+
 /// The files of one folder being read one after another.
 struct Stream {
     last: Instant,
     count: usize,
     /// The first name.
     from: String,
-    /// Continue after this name.
-    until: String,
+    /// What is being read. The rest of the folder is left alone.
+    kinds: HashMap<Kind, Reach>,
+    /// How far files were read early, in both directions.
+    after: Edge,
+    before: Edge,
+}
+
+#[derive(Clone, Default)]
+struct Edge {
+    name: String,
     ended: bool,
 }
 
 enum Job {
     /// One block of an open file.
     Block(Arc<Source>, u32),
-    /// A whole small file that is probably next.
-    File(Arc<Source>),
     /// Keeps a program open on the NAS while it runs, so that nobody replaces it there. That
     /// would happen by itself without the cache.
     Hold(Arc<Source>),
@@ -225,8 +292,15 @@ struct State {
     bytes: usize,
     /// Counts uses, to know which blocks were used last.
     clock: u64,
+    /// For open files. Someone is waiting for these, or almost.
     jobs: VecDeque<Job>,
-    files: usize,
+    /// Files that are probably next, with the blocks to read.
+    files: VecDeque<(Arc<Source>, Vec<u32>)>,
+    /// The other blocks of those files, once they are open.
+    later: VecDeque<(Arc<Source>, u32)>,
+    /// Cached files that are probably next.
+    checks: VecDeque<Arc<Source>>,
+    asking: HashSet<Key>,
     streams: HashMap<i64, Stream>,
     /// When files that nobody opened yet were checked.
     early: HashMap<Key, i64>,
@@ -237,7 +311,9 @@ pub struct Fetcher {
     engine: Arc<Engine>,
     cache: Option<Cache>,
     state: Mutex<State>,
-    work: Condvar,
+    for_readers: Condvar,
+    for_openers: Condvar,
+    for_checkers: Condvar,
     /// Blocks on their way to the cache.
     keep: SyncSender<(Key, Block)>,
     kept: Mutex<Option<Receiver<(Key, Block)>>>,
@@ -252,7 +328,9 @@ impl Fetcher {
             engine,
             cache,
             state: Mutex::default(),
-            work: Condvar::new(),
+            for_readers: Condvar::new(),
+            for_openers: Condvar::new(),
+            for_checkers: Condvar::new(),
             keep,
             kept: Mutex::new(Some(kept)),
             stop: AtomicBool::new(false),
@@ -261,11 +339,15 @@ impl Fetcher {
     }
 
     pub fn start(self: &Arc<Self>) -> Vec<thread::JoinHandle<()>> {
-        let mut threads: Vec<_> = (0..THREADS)
-            .map(|_| {
+        let run = |count: usize, work: fn(&Self)| {
+            (0..count).map(move |_| {
                 let fetcher = self.clone();
-                thread::spawn(move || fetcher.work())
+                thread::spawn(move || work(&fetcher))
             })
+        };
+        let mut threads: Vec<_> = run(READERS, Self::read_blocks)
+            .chain(run(OPENERS, Self::open_files))
+            .chain(run(CHECKERS, Self::check_files))
             .collect();
         if let Some(kept) = self.kept.lock().unwrap().take() {
             let fetcher = self.clone();
@@ -278,7 +360,9 @@ impl Fetcher {
         self.stop.store(true, Relaxed);
         // Taking the lock makes sure that no thread misses this between checking and waiting.
         drop(self.state.lock().unwrap());
-        self.work.notify_all();
+        self.for_readers.notify_all();
+        self.for_openers.notify_all();
+        self.for_checkers.notify_all();
     }
 
     /// Bytes in the cache on this PC.
@@ -327,7 +411,7 @@ impl Fetcher {
         slot.get_or_insert_with(|| {
             let current = self.engine.index.by_id(reader.entry.id).ok().flatten();
             let entry = current.unwrap_or_else(|| reader.entry.clone());
-            Source::new(entry, reader.path.clone())
+            Source::new(entry, reader.path.clone(), false)
         })
         .clone()
     }
@@ -353,14 +437,22 @@ impl Fetcher {
             let mut state = self.state.lock().unwrap();
             state.jobs.push_back(Job::Hold(source.clone()));
             drop(state);
-            self.wake(1);
+            self.for_readers.notify_one();
         }
 
         let (until, keep) = {
             let mut pattern = reader.pattern.lock().unwrap();
             let mut until = pattern.advance(offset, end);
-            if size <= WHOLE {
+            let first_look = offset == 0 && pattern.ahead == 0;
+            if size <= WHOLE || size <= EARLY && Kind::of(&source.entry).is_picture() {
                 until = size;
+            } else if first_look && last + 1 < source.blocks() {
+                // Virus scanners and many other programs look at the end right after the start.
+                let end = source.blocks() - 1;
+                self.request(source, end..=end, last);
+            }
+            if size > EARLY && pattern.began_at_start() {
+                self.learn(source, end);
             }
             let until = block(until.min(size) - 1).max(last);
             let from = pattern.ahead.max(first + 1);
@@ -371,7 +463,7 @@ impl Fetcher {
             }
             (until, keep)
         };
-        if offset == 0 && size <= EARLY {
+        if offset == 0 {
             self.read_folder_ahead(source);
         }
         debug_assert!(until >= last);
@@ -399,6 +491,12 @@ impl Fetcher {
         }
         let first = checked == 0;
         if first {
+            if let Some(block) = block
+                && self.is_loading(source.key(block))
+            {
+                // That includes checking it.
+                let _ = self.block(source, block, false);
+            }
             let early = self.state.lock().unwrap().early.remove(&source.key(0));
             if let Some(early) = early.filter(|early| now() - early <= self.trust) {
                 source.checked.store(early, Relaxed);
@@ -450,6 +548,11 @@ impl Fetcher {
         }
     }
 
+    fn is_loading(&self, key: Key) -> bool {
+        let state = self.state.lock().unwrap();
+        matches!(state.memory.get(&key), Some(Cell::Loading(_)))
+    }
+
     fn has(&self, key: Key) -> bool {
         self.state.lock().unwrap().memory.contains_key(&key)
             || self
@@ -470,97 +573,144 @@ impl Fetcher {
         for block in early {
             state.jobs.push_back(Job::Block(source.clone(), block));
         }
-        let jobs = state.jobs.len();
         drop(state);
-        self.wake(jobs);
+        self.for_readers.notify_all();
+    }
+
+    /// Remembers how far a large file is read from its start.
+    fn learn(&self, source: &Source, end: u64) {
+        let mut state = self.state.lock().unwrap();
+        let stream = state.streams.get_mut(&source.entry.parent);
+        let Some(reach) = stream.and_then(|s| s.kinds.get_mut(&Kind::of(&source.entry))) else {
+            return;
+        };
+        if reach.file != source.entry.id {
+            reach.file = source.entry.id;
+            reach.before = reach.now;
+            reach.now = 0.0;
+        }
+        reach.now = reach.now.max(end as f64 / source.size() as f64);
     }
 
     /// Gets the next files in a folder early when a program is going through it.
     fn read_folder_ahead(&self, source: &Source) {
         let time = Instant::now();
         let folder = source.entry.parent;
+        let name = crate::index::fold(&source.entry.item.name);
         let mut state = self.state.lock().unwrap();
         let recent = state.streams.values().filter(|s| time - s.last < TOGETHER);
         // Someone who copies a folder tree goes on in the next folder in the same way.
-        let before = recent.map(|s| s.count).max().unwrap_or(0) / 2;
+        let before = recent.max_by_key(|s| s.count);
+        let (count, kinds) =
+            before.map_or_else(Default::default, |s| (s.count / 2, s.kinds.clone()));
         state.streams.retain(|_, s| time - s.last < TOGETHER);
-        let name = &source.entry.item.name;
         let stream = state.streams.entry(folder).or_insert_with(|| Stream {
             last: time,
-            count: before,
+            count,
             from: name.clone(),
-            until: String::new(),
-            ended: false,
+            kinds,
+            after: Edge::default(),
+            before: Edge::default(),
         });
-        if *name == stream.from {
-            // Going through it once more.
-            stream.until.clear();
-            stream.ended = false;
+        if name == stream.from {
+            // It may be going through it once more.
+            stream.after = Edge::default();
+            stream.before = Edge::default();
         }
         stream.last = time;
         stream.count += 1;
-        if stream.count < WALK || stream.ended {
+        stream.kinds.entry(Kind::of(&source.entry)).or_default();
+        if stream.count < WALK {
             return;
         }
-        if stream.until.is_empty() || crate::index::fold(name) > crate::index::fold(&stream.until) {
-            stream.until.clone_from(name);
-        }
-        let (count, mut until) = (stream.count, stream.until.clone());
-        let waiting = |state: &State| {
-            let files = state.jobs.iter().filter_map(|job| match job {
-                Job::File(source) => Some(source.size()),
-                _ => None,
-            });
-            files.fold((0, 0), |(n, bytes), size| (n + 1, bytes + size))
+        let is_after = name >= stream.from;
+        let edge = if is_after {
+            &mut stream.after
+        } else {
+            &mut stream.before
         };
-        let (mut files, mut bytes) = waiting(&state);
-        let limit = (count * 2).min(EARLY_FILES);
-        if files >= limit.div_ceil(2) {
-            return;
+        if edge.name.is_empty() || (is_after && name > edge.name) || (!is_after && name < edge.name)
+        {
+            edge.name.clone_from(&name);
         }
+        let (count, mut edge, kinds) = (stream.count, edge.clone(), stream.kinds.clone());
+        let mut files = state.files.len();
+        let blocks = state.files.iter().map(|(_, blocks)| blocks.len());
+        let mut bytes = ((blocks.sum::<usize>() + state.later.len()) * BLOCK) as u64;
         drop(state);
 
         let prefix = source.path.rsplit_once('\\').map_or("", |(path, _)| path);
+        let early = |entry: Entry| {
+            let path = if prefix.is_empty() {
+                entry.item.name.clone()
+            } else {
+                format!("{prefix}\\{}", entry.item.name)
+            };
+            Source::new(entry, path, true)
+        };
+        let is_next = |entry: &Entry| {
+            !entry.is_dir() && entry.item.size > 0 && kinds.contains_key(&Kind::of(entry))
+        };
+
+        let limit = (count * 4).min(EARLY_FILES);
         let mut found = Vec::new();
-        let mut looked = 0;
-        let ended = self
-            .engine
-            .index
-            .children(folder, Some(&until.clone()), |entry| {
-                if files >= limit || bytes >= EARLY_BYTES || looked >= 256 {
-                    return false;
-                }
-                looked += 1;
-                until.clone_from(&entry.item.name);
-                if !entry.is_dir() && (1..=EARLY).contains(&entry.item.size) {
-                    files += 1;
-                    bytes += entry.item.size;
-                    let path = if prefix.is_empty() {
-                        entry.item.name.clone()
-                    } else {
-                        format!("{prefix}\\{}", entry.item.name)
-                    };
-                    found.push(Source::new(entry, path));
-                }
-                true
-            })
-            .unwrap_or(true);
+        if !edge.ended && files < limit.div_ceil(2) && bytes < EARLY_BYTES / 2 {
+            let mut looked = 0;
+            let ended =
+                self.engine
+                    .index
+                    .neighbors(folder, &edge.name.clone(), is_after, |entry| {
+                        if files >= limit || bytes >= EARLY_BYTES || looked >= 256 {
+                            return false;
+                        }
+                        looked += 1;
+                        edge.name = crate::index::fold(&entry.item.name);
+                        if is_next(&entry) {
+                            let reach = kinds[&Kind::of(&entry)];
+                            let source = early(entry);
+                            let blocks = source.first_parts(reach.now.max(reach.before));
+                            files += 1;
+                            bytes += (blocks.len() * BLOCK) as u64;
+                            found.push((source, blocks));
+                        }
+                        true
+                    });
+            edge.ended = ended.unwrap_or(true);
+        }
+        // Checks are only good for a short time, so these stay closer to where the program is.
+        let mut cached = Vec::new();
+        if count % 4 == WALK {
+            let _ = self
+                .engine
+                .index
+                .neighbors(folder, &name, is_after, |entry| {
+                    if is_next(&entry) {
+                        cached.push(early(entry));
+                    }
+                    cached.len() < CHECK_FILES
+                });
+            cached.retain(|source| self.has(source.key(0)));
+        }
 
         let mut state = self.state.lock().unwrap();
         if let Some(stream) = state.streams.get_mut(&folder) {
-            stream.until = until;
-            stream.ended = ended;
+            if is_after {
+                stream.after = edge;
+            } else {
+                stream.before = edge;
+            }
         }
-        state.jobs.extend(found.into_iter().map(Job::File));
-        let jobs = state.jobs.len();
+        state.files.extend(found);
+        for source in cached {
+            let key = source.key(0);
+            let recent = state.early.get(&key);
+            if recent.is_none_or(|time| now() - time > self.trust / 3) && state.asking.insert(key) {
+                state.checks.push_back(source);
+            }
+        }
         drop(state);
-        self.wake(jobs);
-    }
-
-    fn wake(&self, jobs: usize) {
-        for _ in 0..jobs.min(THREADS) {
-            self.work.notify_one();
-        }
+        self.for_openers.notify_all();
+        self.for_checkers.notify_all();
     }
 
     /// Returns a block from memory, or gets it. Waits if another thread is already doing that.
@@ -675,33 +825,29 @@ impl Fetcher {
         let file = Arc::new(file);
         *slot = Some(file.clone());
         source.checked.store(time, Relaxed);
+        if source.early {
+            self.checked_early(source);
+        }
         Ok(file)
     }
 
-    fn work(&self) {
+    fn read_blocks(&self) {
         let mut state = self.state.lock().unwrap();
         while !self.stop.load(Relaxed) {
-            // Blocks of open files come first. Someone is waiting for those, or almost.
-            let next = state
-                .jobs
-                .iter()
-                .position(|job| !matches!(job, Job::File(_)))
-                .or_else(|| (state.files < FILES_AT_ONCE && !state.jobs.is_empty()).then_some(0));
-            let Some(job) = next.and_then(|at| state.jobs.remove(at)) else {
-                state = self.work.wait(state).unwrap();
+            let job = state.jobs.pop_front().or_else(|| {
+                let (source, number) = state.later.pop_front()?;
+                Some(Job::Block(source, number))
+            });
+            let Some(job) = job else {
+                state = self.for_readers.wait(state).unwrap();
                 continue;
             };
-            let is_file = matches!(job, Job::File(_));
-            state.files += usize::from(is_file);
             drop(state);
             match job {
                 Job::Block(source, number) => {
                     if !source.closed.load(Relaxed) && !self.has(source.key(number)) {
                         let _ = self.block(&source, number, false);
                     }
-                }
-                Job::File(source) => {
-                    let _ = self.read_early(&source);
                 }
                 Job::Hold(source) => {
                     if !source.closed.load(Relaxed) && self.open(&source).is_err() {
@@ -711,33 +857,56 @@ impl Fetcher {
                 }
             }
             state = self.state.lock().unwrap();
-            if is_file {
-                state.files -= 1;
-                self.work.notify_one();
+        }
+    }
+
+    /// Opens files that are probably next, and gets their first block.
+    fn open_files(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !self.stop.load(Relaxed) {
+            let Some((source, mut blocks)) = state.files.pop_front() else {
+                state = self.for_openers.wait(state).unwrap();
+                continue;
+            };
+            drop(state);
+            blocks.retain(|&number| !self.has(source.key(number)));
+            let first = blocks.first().copied();
+            let opened = first.is_some_and(|first| self.block(&source, first, false).is_ok());
+            state = self.state.lock().unwrap();
+            if opened {
+                let rest = blocks.into_iter().skip(1);
+                state
+                    .later
+                    .extend(rest.map(|number| (source.clone(), number)));
+                self.for_readers.notify_all();
             }
         }
     }
 
-    /// Gets a whole file that nobody opened yet, and checks what was already cached.
-    fn read_early(&self, source: &Source) -> Result<(), Failure> {
-        for number in 0..source.blocks() {
-            if self.stop.load(Relaxed) {
-                return Ok(());
+    /// Asks about cached files that are probably next.
+    fn check_files(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !self.stop.load(Relaxed) {
+            let Some(source) = state.checks.pop_front() else {
+                state = self.for_checkers.wait(state).unwrap();
+                continue;
+            };
+            drop(state);
+            if self.engine.online() && self.ask(&source).is_ok() {
+                self.checked_early(&source);
             }
-            if !self.has(source.key(number)) {
-                self.block(source, number, false)?;
-            }
+            state = self.state.lock().unwrap();
+            state.asking.remove(&source.key(0));
         }
-        if source.checked.load(Relaxed) == 0 {
-            self.ask(source)?;
-        }
-        let checked = source.checked.load(Relaxed);
+    }
+
+    fn checked_early(&self, source: &Source) {
         let mut state = self.state.lock().unwrap();
         if state.early.len() > 4 * EARLY_FILES {
             state.early.retain(|_, time| now() - *time <= self.trust);
         }
+        let checked = source.checked.load(Relaxed);
         state.early.insert(source.key(0), checked);
-        Ok(())
     }
 
     /// Writes blocks to the cache, a few at a time.
@@ -853,12 +1022,12 @@ mod tests {
         }
 
         fn has(&self, path: &str, block: u32) -> bool {
-            let source = Source::new(self.engine.find(path).unwrap(), path.into());
+            let source = Source::new(self.engine.find(path).unwrap(), path.into(), false);
             self.fetcher.has(source.key(block))
         }
 
         fn on_disk(&self, path: &str, block: u32) -> bool {
-            let source = Source::new(self.engine.find(path).unwrap(), path.into());
+            let source = Source::new(self.engine.find(path).unwrap(), path.into(), false);
             let cache = self.fetcher.cache.as_ref().unwrap();
             cache.contains(&self.engine.index, source.key(block))
         }
@@ -1128,7 +1297,8 @@ mod tests {
         }
         // When all of it is cached, it is checked early.
         let checked = |i: usize| {
-            let source = Source::new(fixture.engine.find(&names[i]).unwrap(), names[i].clone());
+            let entry = fixture.engine.find(&names[i]).unwrap();
+            let source = Source::new(entry, names[i].clone(), false);
             let state = fixture.fetcher.state.lock().unwrap();
             state.early.contains_key(&source.key(0))
         };
@@ -1137,6 +1307,48 @@ mod tests {
             fixture.read(name, 0, 3000);
         }
         fixture.wait_until("early checks", || checked(20));
+        fixture.finish();
+    }
+
+    #[test]
+    fn gets_the_parts_of_large_files_that_programs_start_with() {
+        let names: Vec<String> = (10..30).map(|i| format!("raw\\{i}.dng")).collect();
+        let mut files: Vec<_> = names.iter().map(|n| (n.as_str(), 40 * BLOCK)).collect();
+        files.push(("raw\\15.txt", 3000));
+        let fixture = Fixture::new("parts", TRUST, &files);
+        let mut buffer = vec![0; BLOCK];
+        for name in &names[..4] {
+            // The start, the end, and then a preview in the first quarter.
+            let reader = fixture.open(name);
+            for block in [0, 39].into_iter().chain(1..10) {
+                let offset = block * BLOCK as u64;
+                fixture.fetcher.read(&reader, &mut buffer, offset).unwrap();
+            }
+        }
+        let parts = [0, 1, 5, 9, 38, 39];
+        fixture.wait_until("the same parts of the next files", || {
+            parts.iter().all(|&block| fixture.has(&names[5], block))
+        });
+        assert!(!fixture.has(&names[5], 20), "nobody reads this");
+        assert!(!fixture.has("raw\\15.txt", 0), "nor this kind of file");
+        for (i, name) in names.iter().enumerate() {
+            assert!(fixture.read(name, 0, 40 * BLOCK) == contents(i as u64, 40 * BLOCK));
+        }
+        fixture.finish();
+    }
+
+    #[test]
+    fn follows_a_folder_from_last_to_first_as_well() {
+        let names: Vec<String> = (10..60).map(|i| format!("{i}.jpg")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), 3000)).collect();
+        let fixture = Fixture::new("backwards", TRUST, &files);
+        for name in names.iter().rev().take(6) {
+            fixture.read(name, 0, 3000);
+        }
+        fixture.wait_until("the one before", || fixture.has(&names[40], 0));
+        for (i, name) in names.iter().enumerate().rev() {
+            assert!(fixture.read(name, 0, 3000) == contents(i as u64, 3000));
+        }
         fixture.finish();
     }
 

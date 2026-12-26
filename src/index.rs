@@ -226,10 +226,26 @@ impl Index {
         mut visit: impl FnMut(Entry) -> bool,
     ) -> Result<bool> {
         // No name is empty, so an empty marker starts at the first one.
-        let marker = marker.map(fold).unwrap_or_default();
+        self.neighbors(parent, marker.unwrap_or_default(), true, &mut visit)
+    }
+
+    /// Visits the children that come after `name`, or those before it from last to first.
+    pub fn neighbors(
+        &self,
+        parent: i64,
+        name: &str,
+        after: bool,
+        mut visit: impl FnMut(Entry) -> bool,
+    ) -> Result<bool> {
+        let marker = fold(name);
+        let condition = if after {
+            "fold>?2 ORDER BY fold"
+        } else {
+            "fold<?2 ORDER BY fold DESC"
+        };
         self.read(|db| {
             let mut query = db.prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM entries WHERE parent=?1 AND fold>?2 ORDER BY fold"
+                "SELECT {COLUMNS} FROM entries WHERE parent=?1 AND {condition}"
             ))?;
             let mut rows = query.query(params![parent, marker])?;
             while let Some(row) = rows.next()? {
