@@ -592,6 +592,10 @@ impl Fetcher {
         let mut copied = 0;
         for number in first..=last {
             let data = self.block(source, number, keep)?;
+            if source.checked.load(Relaxed) == 0 {
+                // It was kept on disk right after `check` looked, so nobody compared it.
+                self.check(source, None)?;
+            }
             let start = u64::from(number) * BLOCK as u64;
             let from = offset.max(start);
             let to = end.min(start + BLOCK as u64);
@@ -1268,7 +1272,7 @@ mod tests {
 
         let reader = fixture.open("a");
         let date = fs::metadata(&path).unwrap().modified().unwrap();
-        for seed in 100..104 {
+        for seed in 100..120 {
             // Also with the old contents only on disk, or in memory as well.
             if seed % 2 == 0 {
                 fixture.forget_memory();
