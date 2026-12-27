@@ -83,6 +83,8 @@ struct State {
     /// Counts the changes to the contents, and those to anything.
     changes: u64,
     edits: u64,
+    /// The number of changes that the NAS has put on its disks.
+    flushed: u64,
     /// Whether a write succeeded.
     began: bool,
     /// Whether a program chose the date. It then no longer changes by writing.
@@ -284,6 +286,7 @@ impl Writer {
                     modified: false,
                     changes: 0,
                     edits: 0,
+                    flushed: 0,
                     began: false,
                     dated: false,
                     piece: None,
@@ -561,8 +564,13 @@ impl Writer {
 
     /// Waits until the NAS has everything, and puts it on its disks if a program asks for that.
     pub fn flush(&self, held: &Held) -> io::Result<()> {
-        drop(self.settle(&held.edit, held.edit.state.lock().unwrap())?);
-        held.file.flush()
+        let state = self.settle(&held.edit, held.edit.state.lock().unwrap())?;
+        let changes = state.changes;
+        drop(state);
+        held.file.flush()?;
+        let mut state = held.edit.state.lock().unwrap();
+        state.flushed = state.flushed.max(changes);
+        Ok(())
     }
 
     /// The same for all files.
@@ -751,13 +759,15 @@ impl Writer {
         let edit = held.edit.clone();
         let state = self.settle_last(&edit);
         let (modified, edits) = (state.modified, state.edits);
-        // A NAS only updates the date when Windows really closes the file there, which can be ten
-        // seconds from now. This way, it is the date that the program saw from the start.
-        let date = (state.changes > 0 && !state.dated).then_some(state.item.written);
-        drop(state);
-        if let Some(date) = date.filter(|_| modified && held.allows(FILE_WRITE_ATTRIBUTES)) {
-            let _ = held.file.set_basic(0, [0, 0, date]);
+        if modified
+            && !state.dated
+            && state.failed.is_none()
+            && state.changes != state.flushed
+            && let Err(error) = self.update_date(&held)
+        {
+            self.engine.report(&error);
         }
+        drop(state);
         if modified {
             let entry = self.engine.index.by_id(edit.id).ok().flatten();
             let parent = entry.as_ref().map_or(0, |entry| entry.parent);
@@ -784,6 +794,17 @@ impl Writer {
             self.engine.wrote(edit.id);
         }
         self.leave(&edit);
+    }
+
+    /// A NAS can take seconds to give a changed file its new date, which looks like another change.
+    /// Setting that date here is no solution: Samba then keeps it, whatever others change in the
+    /// next seconds. Nothing may be on its way when this is called, and nothing may be added.
+    fn update_date(&self, held: &Held) -> io::Result<()> {
+        if held.access.share & FILE_SHARE_WRITE != 0 {
+            // Another device can be making the file larger at this moment.
+            return held.file.flush();
+        }
+        held.file.update_date(held.file.item("")?.size)
     }
 
     /// Call this when the last program closes something that has to be deleted.
@@ -1180,15 +1201,30 @@ mod tests {
         assert_eq!(item.created, date - 1000);
         fixture.assert_known("a.txt");
 
-        // Without that, it is the time of the last write, as the program saw it.
-        let (entry, held) = fixture.create("b.txt");
-        fixture.write(&held, b"one", 0);
-        let seen = writer.view(entry.id).unwrap().written;
-        thread::sleep(Duration::from_millis(50));
-        writer.release(held);
-        let item = fixture.engine.find("b.txt").unwrap().item;
-        assert_eq!(item.written, seen);
-        fixture.assert_known("b.txt");
+        // Without that, the NAS decides, and the index knows the result right away.
+        for share in [SHARE_ALL, FILE_SHARE_READ] {
+            let access = Access {
+                share,
+                ..READ_WRITE
+            };
+            let (entry, held) = fixture.create("b.txt");
+            writer.release(held);
+            let before = time();
+            thread::sleep(Duration::from_millis(50));
+            let held = writer.hold(&entry, access).unwrap();
+            fixture.write(&held, &[7; 100_001], 0);
+            fixture.write(&held, b"end", 200_000);
+            writer.release(held);
+            let item = fixture.engine.find("b.txt").unwrap().item;
+            assert!(item.written > before && item.written <= time());
+            assert_eq!(item.size, 200_003);
+            thread::sleep(Duration::from_millis(50));
+            fixture.assert_known("b.txt");
+            let data = fixture.disk("b.txt");
+            assert_eq!(data.len(), 200_003);
+            assert!(data[..100_001].iter().all(|byte| *byte == 7) && data.ends_with(b"\0end"));
+            fixture.delete(&entry).unwrap();
+        }
 
         let folder = fixture.create_folder("folder");
         let held = fixture.writer.hold(&folder, READ_WRITE).unwrap();
@@ -1282,7 +1318,8 @@ mod tests {
                     let find = |path: &str| fixture.engine.find(path);
                     let folder = format!("folder {}", thread % 2);
                     let mut i = 0;
-                    while Instant::now() < end {
+                    // A busy computer needs longer to do enough.
+                    while Instant::now() < end || i < 20 {
                         i += 1;
                         let (a, b) = (
                             format!("{folder}\\{thread} {i} a"),

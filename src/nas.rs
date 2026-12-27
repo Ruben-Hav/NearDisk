@@ -78,8 +78,8 @@ pub fn explain(error: &io::Error) -> String {
     }
 }
 
-/// What a file looked like at some moment. Any edit changes at least one of these. The change
-/// time is kept by the NAS itself, so it also gives away programs that put the old date back.
+/// What a file looked like at some moment. The change time gives away programs that put the old
+/// date back, but not on every NAS: Samba only repeats the date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
     pub size: u64,
@@ -464,6 +464,16 @@ impl NasFile {
         patiently(&[ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED], || {
             self.set(FileRenameInfo, &buffer[0], size)
         })
+    }
+
+    /// Has the NAS give the file its new date now, instead of seconds after it is closed. `size`
+    /// has to be its real size, because a larger file would be cut off there.
+    pub fn update_date(&self, size: u64) -> io::Result<()> {
+        // Samba does that whenever space is reserved, even if the file already has it.
+        let value = FILE_ALLOCATION_INFO {
+            AllocationSize: size as i64,
+        };
+        self.set(FileAllocationInfo, &value, size_of_val(&value))
     }
 
     /// Has the NAS put what it received on its disks.
