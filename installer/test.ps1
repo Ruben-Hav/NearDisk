@@ -105,6 +105,13 @@ $open = [IO.File]::Open('N:\renamed.txt', 'Open', 'ReadWrite', 'Read')
 Check 'a file that is being edited is locked on the server' { try { [IO.File]::OpenWrite('\\localhost\neardisk-test\renamed.txt').Close(); $false } catch { $true } } 1
 $open.Close()
 Check 'and not any more after closing' { [IO.File]::OpenWrite('\\localhost\neardisk-test\renamed.txt').Close(); $true } 3
+$open = [IO.File]::Open('N:\open.txt', 'Create', 'ReadWrite', 'ReadWrite, Delete')
+Remove-Item N:\open.txt
+$open.Write([byte[]](1..100), 0, 100)
+$open.Flush($true)
+Start-Sleep 3
+Check 'a deleted file can be used until it is closed' { $open.Length -eq 100 -and -not (Test-Path N:\open.txt) } 1
+$open.Close()
 Check 'administrators and the server see the same' { (Tree N:\) -eq (Tree "$source") }
 
 Add-Type -AssemblyName Microsoft.VisualBasic

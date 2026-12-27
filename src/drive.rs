@@ -208,6 +208,15 @@ impl Drive {
         Some(current)
     }
 
+    /// The same for something that a program has open. It can still be changed after it was
+    /// deleted.
+    fn latest(&self, entry: &Entry) -> Entry {
+        self.current(entry).unwrap_or_else(|| Entry {
+            item: (self.writer.last(entry.id)).unwrap_or_else(|| entry.item.clone()),
+            ..entry.clone()
+        })
+    }
+
     fn describe(&self, entry: &Entry, info: &mut FileInfo) {
         describe(entry, info);
         if let Some(item) = self.writer.view(entry.id) {
@@ -407,8 +416,7 @@ impl FileSystemContext for Drive {
     }
 
     fn get_file_info(&self, open: &Open, info: &mut FileInfo) -> FspResult<()> {
-        let current = self.current(&open.entry);
-        describe(current.as_ref().unwrap_or(&open.entry), info);
+        describe(&self.latest(&open.entry), info);
         Ok(())
     }
 
@@ -636,8 +644,7 @@ impl FileSystemContext for Drive {
         info: &mut FileInfo,
     ) -> FspResult<()> {
         // Reserving room for later is up to the NAS.
-        let current = self.current(&open.entry);
-        if !allocation || current.is_some_and(|current| size < current.item.size) {
+        if !allocation || size < self.latest(&open.entry).item.size {
             self.with_held(open, FILE_WRITE_DATA, |held| self.writer.resize(held, size))?;
         }
         self.get_file_info(open, info)

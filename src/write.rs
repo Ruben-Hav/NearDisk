@@ -268,6 +268,12 @@ impl Writer {
         state.modified.then(|| state.item.clone())
     }
 
+    /// The last thing known about a file that programs still have open.
+    pub fn last(&self, id: i64) -> Option<Item> {
+        let item = self.edit(id)?.state.lock().unwrap().item.clone();
+        (!item.name.is_empty()).then_some(item)
+    }
+
     /// Whether the contents of a file were changed by a program that still has it open.
     pub fn is_changed(&self, id: i64) -> bool {
         self.edit(id)
