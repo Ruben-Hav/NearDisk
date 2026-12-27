@@ -142,6 +142,13 @@ impl State {
         flying.any(|other| other.start < range.end && range.start < other.end)
     }
 
+    /// How many bytes the NAS doesn't have yet.
+    fn waiting(&self) -> u64 {
+        let piece = self.piece.iter().map(Piece::range);
+        let all = self.flying.iter().cloned().chain(piece);
+        all.map(|range| range.end - range.start).sum()
+    }
+
     fn changed(&mut self) {
         self.modified = true;
         self.changes += 1;
@@ -233,6 +240,26 @@ impl Writer {
             .into_iter()
             .filter_map(|id| self.path(id).ok())
             .collect()
+    }
+
+    /// Files that are on their way to the NAS, and how many bytes of them are left.
+    pub fn saving(&self) -> (Vec<String>, u64) {
+        let edits: Vec<_> = self.edits.lock().unwrap().values().cloned().collect();
+        let (mut files, mut left) = (Vec::new(), 0);
+        for edit in edits {
+            // Someone who holds this for longer is waiting for the NAS.
+            if let Ok(state) = edit.state.try_lock() {
+                let bytes = state.waiting();
+                let grows = state.grow.is_some() && state.reached < state.item.size;
+                if bytes == 0 && !grows {
+                    continue;
+                }
+                left += bytes;
+            }
+            files.extend(self.path(edit.id));
+        }
+        files.sort();
+        (files, left)
     }
 
     /// Waits until the NAS has everything. If that goes wrong now, no program will hear it.
@@ -1151,6 +1178,27 @@ mod tests {
             assert!(!fixture.exists("report.tmp"));
         }
         assert!(fixture.writer.incomplete().is_empty());
+        fixture.finish();
+    }
+
+    #[test]
+    fn shows_what_is_still_on_its_way() {
+        let fixture = Fixture::new("saving", false);
+        let nothing = (vec![], 0);
+        let (_, held) = fixture.create("a");
+        fixture.write(&held, b"1234", 0);
+        fixture.writer.flush(&held).unwrap();
+        assert_eq!(fixture.writer.saving(), nothing);
+        held.edit.state.lock().unwrap().flying.push(10..110);
+        assert_eq!(fixture.writer.saving(), (vec!["a".into()], 100));
+        {
+            // Waiting for the NAS to do something else with it.
+            let _busy = held.edit.state.lock().unwrap();
+            assert_eq!(fixture.writer.saving(), (vec!["a".into()], 0));
+        }
+        held.edit.state.lock().unwrap().flying.clear();
+        fixture.writer.release(held);
+        assert_eq!(fixture.writer.saving(), nothing);
         fixture.finish();
     }
 

@@ -637,7 +637,9 @@ impl Fetcher {
         }
         match self.ask(source) {
             Err(Failure::Os(code)) => {
-                let offline = is_offline(&io::Error::from_raw_os_error(code));
+                let error = io::Error::from_raw_os_error(code);
+                self.engine.report(&error);
+                let offline = is_offline(&error);
                 if !offline {
                     self.engine.read_soon(source.entry.parent, Duration::ZERO);
                 }

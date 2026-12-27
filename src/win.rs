@@ -289,6 +289,34 @@ pub fn start_limited(program: &Path, argument: &str) -> io::Result<(Handle, File
     }
 }
 
+/// Opens a program for the user, without administrator rights.
+pub fn open_limited(program: &Path, argument: &str) -> io::Result<()> {
+    let token = limited_token()?;
+    let mut command = wide(format!("\"{}\" {argument}", program.display()));
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut started = PROCESS_INFORMATION::default();
+    check(unsafe {
+        CreateProcessAsUserW(
+            token.0,
+            wide(program).as_ptr(),
+            command.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            0,
+            ptr::null(),
+            ptr::null(),
+            &startup,
+            &mut started,
+        )
+    })?;
+    drop((Handle(started.hThread), Handle(started.hProcess)));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

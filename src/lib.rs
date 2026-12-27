@@ -10,6 +10,7 @@ pub mod nas;
 pub mod signin;
 pub mod status;
 pub mod thumbs;
+pub mod tray;
 pub mod watch;
 pub mod win;
 pub mod write;

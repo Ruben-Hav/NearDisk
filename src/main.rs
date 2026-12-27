@@ -17,6 +17,7 @@ use neardisk::{
     status::{State, Status},
     stop_name,
     thumbs::{self, Thumbnails},
+    tray::{Tray, View},
     win,
     write::Writer,
 };
@@ -133,14 +134,14 @@ impl Running {
         })
     }
 
-    fn stop(mut self) {
+    fn stop(mut self, tray: Option<&Tray>) {
         if let Some(thumbnails) = &self.thumbnails {
             thumbnails.stop();
         }
         self.mount = None;
         // What was still on its way first has to arrive.
         self.writer.stop();
-        self.log_lost();
+        self.lost(tray);
         self.engine.stop();
         self.fetcher.stop();
         if let Err(error) = join(self.threads, Duration::from_secs(5)) {
@@ -149,9 +150,32 @@ impl Running {
         log(&format!("drive {}: stopped", self.config.letter));
     }
 
-    fn log_lost(&self) {
-        for path in self.writer.lost() {
+    /// Tells the user about files that the NAS didn't get all of. Returns whether there are any.
+    fn lost(&self, tray: Option<&Tray>) -> bool {
+        let lost = self.writer.lost();
+        for path in &lost {
             log(&format!("the NAS didn't get everything of {path}"));
+        }
+        let any = !lost.is_empty();
+        if let Some(tray) = tray.filter(|_| any) {
+            tray.warn(lost);
+        }
+        any
+    }
+
+    /// The last status, with what can change quickly as it is now.
+    fn view(&self, status: &Status) -> View {
+        let (saving, left) = self.writer.saving();
+        let mut status = status.clone();
+        if !self.engine.online() {
+            status.state = State::Offline;
+        }
+        View {
+            status,
+            label: self.config.label.clone(),
+            share: self.config.share.clone(),
+            saving,
+            left,
         }
     }
 
@@ -188,6 +212,12 @@ fn run() -> Result<()> {
         return Ok(());
     };
     let stop = win::create_event(Some(&stop_name()))?;
+    // Without the icon, the drive still works.
+    let tray = Tray::start()
+        .inspect_err(|error| log(&format!("show the icon: {error:#}")))
+        .ok();
+    let tray = tray.as_ref();
+    let mut status = Status::default();
     let settings_time = || fs::metadata(config::path()).and_then(|m| m.modified()).ok();
     let mut running: Option<Running> = None;
     let mut problem = String::new();
@@ -204,7 +234,7 @@ fn run() -> Result<()> {
             let same = matches!((&running, &config), (Some(r), Some(Ok(c))) if r.config == *c);
             if !same {
                 if let Some(old) = running.take() {
-                    old.stop();
+                    old.stop(tray);
                 }
                 let result = match config {
                     Some(Ok(config)) if config.enabled => Running::start(config).map(Some),
@@ -225,12 +255,10 @@ fn run() -> Result<()> {
             }
             next_status = Instant::now();
         }
-        if Instant::now() >= next_status {
+        let lost = running.as_ref().is_some_and(|running| running.lost(tray));
+        if lost || Instant::now() >= next_status {
             let counting = Instant::now();
-            if let Some(running) = &running {
-                running.log_lost();
-            }
-            let mut status = running.as_ref().map(Running::status).unwrap_or_default();
+            status = running.as_ref().map(Running::status).unwrap_or_default();
             if running.is_none() {
                 status.state = match (problem.is_empty(), loaded) {
                     (false, _) => State::Error,
@@ -239,19 +267,32 @@ fn run() -> Result<()> {
                 };
             }
             status.message.clone_from(&problem);
-            status.updated = seconds();
             // Counting a large share takes some work, so do that less often.
             next_status = Instant::now() + (counting.elapsed() * 50).max(Duration::from_secs(2));
-            if let Err(error) = status.save() {
+            let updated = seconds();
+            let saved = Status {
+                updated,
+                ..status.clone()
+            };
+            if let Err(error) = saved.save() {
                 log(&format!("save status: {error:#}"));
             }
+        }
+        if let Some(tray) = tray {
+            tray.show(match &running {
+                Some(running) => running.view(&status),
+                None => View {
+                    status: status.clone(),
+                    ..View::default()
+                },
+            });
         }
         if win::wait(&stop, 500) {
             break;
         }
     }
     if let Some(running) = running {
-        running.stop();
+        running.stop(tray);
     }
     // Without a fresh status, the settings window knows the app is not running.
     let _ = Status::default().save();
