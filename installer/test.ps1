@@ -110,8 +110,9 @@ Remove-Item N:\open.txt
 $open.Write([byte[]](1..100), 0, 100)
 $open.Flush($true)
 Start-Sleep 3
-Check 'a deleted file can be used until it is closed' { $open.Length -eq 100 -and -not (Test-Path N:\open.txt) } 1
+Check 'a deleted file can be used until it is closed' { $open.Length -eq 100 } 1
 $open.Close()
+Check 'and is gone after that' { -not (Test-Path N:\open.txt) -and -not (Test-Path "$source\open.txt") } 3
 Check 'administrators and the server see the same' { (Tree N:\) -eq (Tree "$source") }
 
 Add-Type -AssemblyName Microsoft.VisualBasic
