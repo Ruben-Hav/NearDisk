@@ -61,15 +61,18 @@ const SILENT: Duration = Duration::from_secs(10);
 /// Colors as Windows wants them: blue, green, red.
 const BACKGROUND: u32 = 0x202020;
 const TITLE: u32 = 0x2b2b2b;
-const ACCENT: u32 = 0xdf9b50;
+const ACCENT: u32 = 0xff9b2e;
 const CARD: u32 = 0x282828;
 const BORDER: u32 = 0x393939;
 const HOVER: u32 = 0x404040;
 const BRIGHT: u32 = 0xf3f3f3;
 const NORMAL: u32 = 0xcecece;
 const SOFT: u32 = 0x9c9c9c;
-const GOOD: (u32, u32) = (0x46382a, 0xdfb477);
-const WARN: (u32, u32) = (0x2a3846, 0x82b5e3);
+const WARNING: u32 = 0x4ab9ff;
+/// Behind the white text of a state: everything is fine, it is busy, or something is wrong.
+const DONE: u32 = 0x457f1b;
+const BUSY: u32 = 0xdb6a1a;
+const PROBLEM: u32 = 0x0a55c0;
 
 /// Sizes at 100%.
 const WIDTH: i32 = 440;
@@ -88,6 +91,8 @@ const ROWS: usize = 6;
 pub struct Card {
     title: String,
     state: String,
+    /// There is nothing left to do.
+    done: bool,
     tip: String,
     rows: Vec<Row>,
     /// Nothing was heard of it for a while.
@@ -122,6 +127,14 @@ impl Card {
             rows: vec![row],
             gone: true,
             ..self
+        }
+    }
+
+    fn color(&self) -> u32 {
+        match (self.gone, self.done) {
+            (true, _) => PROBLEM,
+            (_, true) => DONE,
+            _ => BUSY,
         }
     }
 
@@ -198,6 +211,15 @@ impl View {
                 ("Not saved", text)
             }
             _ => ("Up to date", "Everything you saved is on the NAS".into()),
+        }
+    }
+
+    /// The color of the state.
+    fn color(&self) -> u32 {
+        match self.state().0 {
+            "Up to date" => DONE,
+            "Problem" | "Unreachable" | "Not saved" => PROBLEM,
+            _ => BUSY,
         }
     }
 
@@ -1035,9 +1057,8 @@ impl Canvas {
         self.text("\u{E713}", scale.gear(), fonts.symbols, gear, DT_CENTER);
 
         let (short, sentence) = view.state();
-        let warns = matches!(short, "Problem" | "Unreachable" | "Not saved");
         self.frame(scale.card(), over == Some(Spot::Drive));
-        self.heading(CARD_TOP, &view.name(), short, warns, fonts);
+        self.heading(CARD_TOP, &view.name(), short, view.color(), fonts);
         let row =
             |top: i32, bottom: i32| scale.rect(26, CARD_TOP + top, WIDTH - 26, CARD_TOP + bottom);
         let how = DT_LEFT | DT_PATH_ELLIPSIS;
@@ -1051,23 +1072,27 @@ impl Canvas {
             self.text(&found, row(58, 80), fonts.body, NORMAL, DT_LEFT);
             self.text(&free, row(58, 80), fonts.body, NORMAL, DT_RIGHT);
         }
-        let color = if warns { WARN.1 } else { NORMAL };
+        let color = if view.color() == PROBLEM {
+            WARNING
+        } else {
+            NORMAL
+        };
         let how = DT_LEFT | DT_END_ELLIPSIS;
         self.text(&sentence, row(82, 104), fonts.body, color, how);
 
         for (i, (text, warning)) in view.lines().iter().enumerate() {
             let top = CARD_TOP + CARD_HEIGHT + 8 + i as i32 * LINE;
             let rect = scale.rect(26, top, WIDTH - 26, top + LINE);
-            let color = if *warning { WARN.1 } else { SOFT };
+            let color = if *warning { WARNING } else { SOFT };
             self.text(text, rect, fonts.body, color, DT_LEFT | DT_PATH_ELLIPSIS);
         }
         if let (Some(card), Some(area)) = (&view.card, scale.other_card(view)) {
             self.frame(area, over == Some(Spot::Card));
-            self.heading(view.below(), &card.title, &card.state, card.gone, fonts);
+            self.heading(view.below(), &card.title, &card.state, card.color(), fonts);
             for (i, row) in card.rows.iter().enumerate() {
                 let top = view.below() + 34 + i as i32 * LINE;
                 let mut rect = scale.rect(26, top, WIDTH - 26, top + LINE);
-                let color = if row.warning { WARN.1 } else { NORMAL };
+                let color = if row.warning { WARNING } else { NORMAL };
                 let how = DT_RIGHT | DT_END_ELLIPSIS;
                 self.text(&row.right, rect, fonts.body, color, how);
                 if !row.right.is_empty() {
@@ -1093,13 +1118,12 @@ impl Canvas {
     }
 
     /// The first row of a card: a name, and its state on the right.
-    fn heading(&self, top: i32, name: &str, state: &str, warns: bool, fonts: &Fonts) {
+    fn heading(&self, top: i32, name: &str, state: &str, color: u32, fonts: &Fonts) {
         let row = self.scale.rect(26, top + 8, WIDTH - 26, top + 31);
-        let (back, front) = if warns { WARN } else { GOOD };
         let left = row.right - self.width(state, fonts.strong) - self.scale.of(20);
         let pill = RECT { left, ..row };
-        self.round(pill, 10, back);
-        self.text(state, pill, fonts.strong, front, DT_CENTER);
+        self.round(pill, 10, color);
+        self.text(state, pill, fonts.strong, 0xffffff, DT_CENTER);
         let right = left - self.scale.of(8);
         let how = DT_LEFT | DT_END_ELLIPSIS;
         self.text(name, RECT { right, ..row }, fonts.strong, BRIGHT, how);
@@ -1332,19 +1356,20 @@ mod tests {
     #[test]
     fn says_what_is_going_on() {
         let expected = [
-            ("Up to date", Glyph::Fine),
-            ("Connecting", Glyph::Moving(0)),
-            ("Saving", Glyph::Moving(0)),
-            ("Unreachable", Glyph::Unreachable),
-            ("Not saved", Glyph::Problem),
-            ("Saving", Glyph::Problem),
+            ("Up to date", DONE, Glyph::Fine),
+            ("Connecting", BUSY, Glyph::Moving(0)),
+            ("Saving", BUSY, Glyph::Moving(0)),
+            ("Unreachable", PROBLEM, Glyph::Unreachable),
+            ("Not saved", PROBLEM, Glyph::Problem),
+            ("Saving", BUSY, Glyph::Problem),
             // The other program's state is not that of the drive.
-            ("Saving", Glyph::Moving(0)),
-            ("Up to date", Glyph::Fine),
+            ("Saving", BUSY, Glyph::Moving(0)),
+            ("Up to date", DONE, Glyph::Fine),
         ];
         let views = views();
-        for ((_, view), (short, glyph)) in views.iter().zip(expected) {
+        for ((_, view), (short, color, glyph)) in views.iter().zip(expected) {
             assert_eq!((view.state().0, view.glyph()), (short, glyph));
+            assert_eq!(view.color(), color, "{short}");
             assert!(view.visible() && view.tip().starts_with("Cloud (E:) · "));
         }
         assert_eq!(views[2].1.state().1, "Saving 2 files, 12 MB to go");
@@ -1359,6 +1384,9 @@ mod tests {
         let card = Card::read(CARD_TEXT.as_bytes()).unwrap();
         assert_eq!((&*card.title, &*card.state), ("SteadySync", "Syncing"));
         assert_eq!((card.rows.len(), card.gone), (3, false));
+        assert_eq!(card.color(), BUSY);
+        let done = Card::read(br#"{"title":"x","done":true}"#).unwrap();
+        assert_eq!((done.color(), done.gone().color()), (DONE, PROBLEM));
         // Fields that are missing or unknown don't matter, but it needs a name.
         assert!(Card::read(br#"{"title":"x","new":1}"#).is_some());
         for wrong in [&b""[..], b"{}", b"[1]", b"\xff\xfe", br#"{"title":5}"#] {

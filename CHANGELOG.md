@@ -3,6 +3,7 @@
 ## 0.6.1 (unreleased)
 
 - NearDisk also starts on a PC that doesn't have the Visual C++ runtime from Microsoft.
+- The panel of the icon shows with a color whether everything is fine (green), it is busy (blue), or there is a problem (orange).
 
 ## 0.6.0 (unreleased)
 
