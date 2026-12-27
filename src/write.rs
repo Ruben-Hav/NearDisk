@@ -83,8 +83,7 @@ struct State {
     /// The file as programs see it, with everything that is still on its way.
     item: Item,
     users: usize,
-    /// Whether it was made just now, by the only program that writes to it. What the NAS has is
-    /// then known without asking.
+    /// Whether it was made by the program that has it open now.
     new: bool,
     /// Whether the index still has to hear about something.
     modified: bool,
@@ -451,7 +450,7 @@ impl Writer {
         {
             let mut state = edit.state.lock().unwrap();
             state.reached = item.size;
-            state.new = access.share & FILE_SHARE_WRITE == 0;
+            state.new = true;
             state.item = item;
         }
         let file = Arc::new(file);
@@ -844,7 +843,10 @@ impl Writer {
     /// next seconds.
     fn close(&self, held: Held, state: MutexGuard<State>, name: &str) -> io::Result<Item> {
         let Held { edit, file, access } = held;
-        let certain = state.new && state.failed.is_none() && state.reached == state.item.size;
+        let shared = access.share & FILE_SHARE_WRITE != 0;
+        // Nobody else could write to it.
+        let certain =
+            state.new && !shared && state.failed.is_none() && state.reached == state.item.size;
         if state.dated && certain {
             let expected = Item {
                 name: name.into(),
@@ -859,7 +861,7 @@ impl Writer {
             drop(state);
             return file.item(name);
         }
-        if access.share & FILE_SHARE_WRITE == 0 {
+        if !shared {
             // The state stays locked, so nothing can be added in the meantime.
             let size = if certain {
                 state.reached
@@ -873,21 +875,24 @@ impl Writer {
             return file.item(name);
         }
         // Another device can be making the file larger at this moment, so that is not possible.
-        // Closing it has the same effect.
+        let new = state.new;
         drop(state);
-        match Arc::try_unwrap(file) {
-            Ok(file) => {
-                drop(file);
-                self.engine.nas.item(&self.path(edit.id)?, name)
-            }
-            // It is still being read.
-            Err(file) => {
-                if let Err(error) = file.flush() {
-                    self.engine.report(&error);
+        let mut file = file;
+        if new {
+            // Closing it has the same effect. For other files, Windows only does that seconds later.
+            match Arc::try_unwrap(file) {
+                Ok(closed) => {
+                    drop(closed);
+                    return self.engine.nas.item(&self.path(edit.id)?, name);
                 }
-                file.item(name)
+                Err(in_use) => file = in_use,
             }
         }
+        // This works too, but takes the NAS much longer.
+        if let Err(error) = file.flush() {
+            self.engine.report(&error);
+        }
+        file.item(name)
     }
 
     /// The same for a new file with a date that was chosen by a program. Such files often come in

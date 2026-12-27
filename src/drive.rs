@@ -125,6 +125,8 @@ pub struct Open {
     reader: Reader,
     /// Whether every write has to be on the NAS before the program goes on.
     through: bool,
+    /// Whether the program may write to it.
+    writes: bool,
     /// Its own opening on the NAS. A program that asked to write has it from the start, so that
     /// the file is locked there as well.
     held: Mutex<Option<Held>>,
@@ -238,19 +240,24 @@ impl Drive {
         action: impl FnOnce(&Held) -> io::Result<T>,
     ) -> FspResult<T> {
         let mut held = open.held.lock().unwrap();
-        let old = held.as_ref().map_or(0, |held| held.access.rights);
-        if old & rights != rights {
-            let access = Access {
-                rights: old | rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                share: SHARE_ALL,
-            };
-            let new = self.writer.hold(&open.entry, access).map_err(fail)?;
-            if let Some(old) = held.replace(new) {
-                self.writer.release(old);
-            }
+        if let Some(held) = held.as_ref().filter(|held| held.allows(rights)) {
+            return action(held).map_err(fail);
         }
-        let held = held.as_ref().expect("it was just opened");
-        action(held).map_err(fail)
+        let old = held.as_ref().map_or(0, |held| held.access.rights);
+        let access = Access {
+            rights: old | rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            share: SHARE_ALL,
+        };
+        let new = self.writer.hold(&open.entry, access).map_err(fail)?;
+        let result = action(&new).map_err(fail);
+        if rights & FILE_WRITE_DATA != 0 && !open.writes {
+            // A program can empty a file by opening it without the right to write. After that, it
+            // doesn't keep others from using the file.
+            self.writer.release(new);
+        } else if let Some(old) = held.replace(new) {
+            self.writer.release(old);
+        }
+        result
     }
 
     /// Prepares everything for a program that opened or created something.
@@ -265,6 +272,7 @@ impl Drive {
             entry,
             reader,
             through: options & WRITE_THROUGH != 0,
+            writes: granted & WRITE != 0,
             held: Mutex::new(held),
             following: Mutex::new(following),
         }
