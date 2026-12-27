@@ -705,7 +705,8 @@ mod tests {
         let code = |path| engine.find(path).unwrap_err().raw_os_error();
         assert_eq!(code(r"\a\nope.txt"), Some(2));
         assert_eq!(code(r"\nope\file.txt"), Some(3));
-        assert_eq!(code(r"\a\b\c\deep.txt\x"), Some(2));
+        // A file can't contain anything. Windows says the same for C:.
+        assert_eq!(code(r"\a\b\c\deep.txt\x"), Some(3));
         fixture.finish();
     }
 

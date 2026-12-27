@@ -8,7 +8,7 @@
 
 use crate::nas::Version;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -140,8 +140,10 @@ impl Index {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        let db = Connection::open(path).context("open index")?;
+        let mut db = Connection::open(path).context("open index")?;
         db.busy_timeout(Duration::from_secs(10))?;
+        // SQLite only waits for a lock at the start. One that is needed halfway fails at once.
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4096;
              PRAGMA journal_size_limit=8388608;
@@ -695,6 +697,30 @@ mod tests {
             })
             .unwrap();
         names
+    }
+
+    #[test]
+    fn changes_wait_for_a_locked_database() {
+        let (folder, index) = index("locked");
+        let file = index.add(ROOT, &item("a.txt", 0, 5)).unwrap();
+        let other = Connection::open(folder.join("index.db")).unwrap();
+        let locked = |change: &(dyn Fn() -> Result<()> + Sync)| {
+            // A connection that only reads can also need this lock for a moment.
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::scope(|scope| {
+                let unlock = scope.spawn(|| std::thread::sleep(Duration::from_millis(100)));
+                let changed = scope.spawn(change);
+                unlock.join().unwrap();
+                other.execute_batch("COMMIT").unwrap();
+                changed.join().unwrap().unwrap();
+            });
+        };
+        locked(&|| index.rename(file.id, ROOT, "b.txt"));
+        locked(&|| index.add(ROOT, &item("c.txt", 0, 5)).map(|_| ()));
+        locked(&|| index.apply_listing(ROOT, vec![], 10).map(|_| ()));
+        assert!(names(&index, ROOT, None).is_empty());
+        drop((index, other));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
