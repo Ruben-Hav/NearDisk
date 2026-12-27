@@ -332,11 +332,16 @@ impl Nas {
     /// Asks which version of a file the NAS has. Much faster than opening it for reading,
     /// because a virus scanner then goes through the whole file first.
     pub fn version(&self, relative: &str) -> io::Result<Version> {
+        Ok(self.item(relative, "")?.version())
+    }
+
+    /// Asks for everything the index keeps about a file.
+    pub fn item(&self, relative: &str, name: &str) -> io::Result<Item> {
         // Without the second one, Windows gives an answer that can be 10 seconds old.
         let access = FILE_READ_ATTRIBUTES | FILE_READ_EA;
         open(&self.path(relative), access, 0)
             .map(|handle| NasFile::new(handle, None))?
-            .version()
+            .item(name)
     }
 
     /// Opens a file for reading any part of it with [`NasFile::read_at`].

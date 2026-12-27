@@ -20,7 +20,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -43,6 +43,11 @@ const MEMORY: usize = 64 << 20;
 const PART: u64 = 64 << 10;
 /// How long such a part is good for, because another device can change the file too.
 const PART_LASTS: Duration = Duration::from_secs(1);
+
+/// How often the NAS has to keep exactly what a program set before that is taken for granted,
+/// and how often it is still checked after that.
+const AGREES: u32 = 8;
+const CHECK_EVERY: u32 = 32;
 
 /// Attributes that a program can set.
 const SETTABLE: u32 = FILE_ATTRIBUTE_READONLY
@@ -78,6 +83,9 @@ struct State {
     /// The file as programs see it, with everything that is still on its way.
     item: Item,
     users: usize,
+    /// Whether it was made just now, by the only program that writes to it. What the NAS has is
+    /// then known without asking.
+    new: bool,
     /// Whether the index still has to hear about something.
     modified: bool,
     /// Counts the changes to the contents, and those to anything.
@@ -186,6 +194,8 @@ pub struct Writer {
     bytes: AtomicUsize,
     /// Files that disappear when these are closed.
     deleting: Mutex<HashMap<i64, Arc<NasFile>>>,
+    /// How often in a row the NAS kept exactly what a program set.
+    agreed: AtomicU32,
     /// Files that did not completely arrive on the NAS.
     damaged: Mutex<HashSet<i64>>,
     /// Their paths, until someone asks.
@@ -203,6 +213,7 @@ impl Writer {
             for_senders: Condvar::new(),
             bytes: AtomicUsize::new(0),
             deleting: Mutex::default(),
+            agreed: AtomicU32::new(0),
             damaged: Mutex::default(),
             lost: Mutex::default(),
             stop: AtomicBool::new(false),
@@ -316,6 +327,7 @@ impl Writer {
                 state: Mutex::new(State {
                     item: Item::default(),
                     users: 0,
+                    new: false,
                     modified: false,
                     changes: 0,
                     edits: 0,
@@ -371,6 +383,7 @@ impl Writer {
                 self.engine.correct(entry, item.version());
             }
             state.reached = item.size;
+            state.new = false;
             if !state.modified {
                 state.item = item;
             }
@@ -438,6 +451,7 @@ impl Writer {
         {
             let mut state = edit.state.lock().unwrap();
             state.reached = item.size;
+            state.new = access.share & FILE_SHARE_WRITE == 0;
             state.item = item;
         }
         let file = Arc::new(file);
@@ -498,6 +512,7 @@ impl Writer {
             if let Err(error) = result {
                 self.engine.report(&error);
                 // Part of it can have arrived.
+                state.new = false;
                 state.changed();
                 return Err(error);
             }
@@ -791,22 +806,13 @@ impl Writer {
     pub fn release(&self, held: Held) {
         let edit = held.edit.clone();
         let state = self.settle_last(&edit);
-        let (modified, edits) = (state.modified, state.edits);
-        if modified
-            && !state.dated
-            && state.failed.is_none()
-            && state.changes != state.flushed
-            && let Err(error) = self.update_date(&held)
-        {
-            self.engine.report(&error);
-        }
-        drop(state);
-        if modified {
+        if state.modified {
+            let edits = state.edits;
             let entry = self.engine.index.by_id(edit.id).ok().flatten();
             let parent = entry.as_ref().map_or(0, |entry| entry.parent);
             let _changing = self.engine.changing(&[parent]);
             let name = entry.map_or(String::new(), |entry| entry.item.name);
-            match held.file.item(&name) {
+            match self.close(held, state, &name) {
                 Ok(item) => {
                     let _ = self.engine.index.set_item(edit.id, &item);
                     let mut state = edit.state.lock().unwrap();
@@ -823,21 +829,85 @@ impl Writer {
                     self.engine.read_soon(parent, Duration::ZERO);
                 }
             }
-            drop(held);
             self.engine.wrote(edit.id);
+        } else {
+            drop(state);
+            drop(held);
         }
         self.leave(&edit);
     }
 
+    /// Closes a changed file that the NAS has completely. Returns how the NAS has it now.
+    ///
     /// A NAS can take seconds to give a changed file its new date, which looks like another change.
     /// Setting that date here is no solution: Samba then keeps it, whatever others change in the
-    /// next seconds. Nothing may be on its way when this is called, and nothing may be added.
-    fn update_date(&self, held: &Held) -> io::Result<()> {
-        if held.access.share & FILE_SHARE_WRITE != 0 {
-            // Another device can be making the file larger at this moment.
-            return held.file.flush();
+    /// next seconds.
+    fn close(&self, held: Held, state: MutexGuard<State>, name: &str) -> io::Result<Item> {
+        let Held { edit, file, access } = held;
+        let certain = state.new && state.failed.is_none() && state.reached == state.item.size;
+        if state.dated && certain {
+            let expected = Item {
+                name: name.into(),
+                // Samba only repeats the date here. Others are asked every time.
+                changed: state.item.written,
+                ..state.item.clone()
+            };
+            drop(state);
+            return self.close_dated(&file, expected);
         }
-        held.file.update_date(held.file.item("")?.size)
+        if state.dated || state.failed.is_some() || state.changes == state.flushed {
+            drop(state);
+            return file.item(name);
+        }
+        if access.share & FILE_SHARE_WRITE == 0 {
+            // The state stays locked, so nothing can be added in the meantime.
+            let size = if certain {
+                state.reached
+            } else {
+                file.item("")?.size
+            };
+            if let Err(error) = file.update_date(size) {
+                self.engine.report(&error);
+            }
+            drop(state);
+            return file.item(name);
+        }
+        // Another device can be making the file larger at this moment, so that is not possible.
+        // Closing it has the same effect.
+        drop(state);
+        match Arc::try_unwrap(file) {
+            Ok(file) => {
+                drop(file);
+                self.engine.nas.item(&self.path(edit.id)?, name)
+            }
+            // It is still being read.
+            Err(file) => {
+                if let Err(error) = file.flush() {
+                    self.engine.report(&error);
+                }
+                file.item(name)
+            }
+        }
+    }
+
+    /// The same for a new file with a date that was chosen by a program. Such files often come in
+    /// large numbers, so a NAS that always keeps exactly what was set isn't asked every time.
+    fn close_dated(&self, file: &NasFile, expected: Item) -> io::Result<Item> {
+        let agreed = self.agreed.fetch_add(1, Relaxed);
+        if agreed >= AGREES && !agreed.is_multiple_of(CHECK_EVERY) {
+            return Ok(expected);
+        }
+        let item = file.item(&expected.name)?;
+        let accessed = item.accessed;
+        if item
+            != (Item {
+                accessed,
+                ..expected
+            })
+        {
+            self.agreed.store(0, Relaxed);
+        }
+        Ok(item)
     }
 
     /// Call this when the last program closes something that has to be deleted.
@@ -1288,6 +1358,48 @@ mod tests {
         let folder = fixture.engine.find("folder").unwrap();
         assert_eq!(folder.item.attrs, system | DIRECTORY);
         assert!(folder.is_dir());
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_new_file_is_known_without_asking_too_much() {
+        let fixture = Fixture::new("asking", false);
+        let writer = &fixture.writer;
+        let date = 131_000_000_000_000_000;
+        let save = |name: &str, share, dated| {
+            let access = Access {
+                share,
+                ..READ_WRITE
+            };
+            let (entry, held) = writer.create(name, access, 0, false).unwrap();
+            let held = held.unwrap();
+            writer.resize(&held, 5000).unwrap();
+            fixture.write(&held, &[1; 3000], 0);
+            fixture.write(&held, &[2; 2000], 3000);
+            if dated {
+                writer.set_basic(&held, None, [0, 0, date]).unwrap();
+            }
+            writer.release(held);
+            assert_eq!(fixture.disk(name).len(), 5000);
+            fixture.engine.index.by_id(entry.id).unwrap().unwrap().item
+        };
+        for (i, share) in [SHARE_ALL, FILE_SHARE_READ, 0].into_iter().enumerate() {
+            for dated in [false, true] {
+                let name = format!("{i}-{dated}");
+                let item = save(&name, share, dated);
+                assert_eq!((item.size, item.written == date), (5000, dated));
+                fixture.assert_known(&name);
+            }
+        }
+        // Windows does more than repeat the date, so it is asked every time.
+        assert_eq!(writer.agreed.load(Relaxed), 0);
+        writer.agreed.store(CHECK_EVERY - 1, Relaxed);
+        let item = save("trusted", 0, true);
+        assert_eq!((item.size, item.written, item.changed), (5000, date, date));
+        // But not forever.
+        save("checked", 0, true);
+        fixture.assert_known("checked");
+        assert_eq!(writer.agreed.load(Relaxed), 0);
         fixture.finish();
     }
 
