@@ -15,7 +15,7 @@ Windows asks your NAS about every folder and file, one at a time. NearDisk keeps
 
 You need 64-bit Windows 10 (1809) or 11, and a NAS or PC with an SMB share.
 
-1. Run `NearDisk-Setup.exe` from [Releases](https://github.com/Ruben-Hav/NearDisk/releases).
+1. Run `NearDisk-Setup.exe` from [Releases](https://github.com/Ruben-Hav/NearDisk/releases). If Windows says it doesn't know the program, click **More info > Run anyway**.
 2. Enter your network folder, such as `\\nas\share`, and click **Connect**.
 
 The first index is built in the background. You can use the drive in the meantime.

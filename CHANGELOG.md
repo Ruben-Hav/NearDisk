@@ -1,16 +1,16 @@
 # Changelog
 
-## 0.6.1 (unreleased)
+## 0.6.1
 
 - NearDisk also starts on a PC that doesn't have the Visual C++ runtime from Microsoft.
 - The panel of the icon shows with a color whether everything is fine (green), it is busy (blue), or there is a problem (orange).
 
-## 0.6.0 (unreleased)
+## 0.6.0
 
 - Another program can show its status in the same icon and panel. The backup program SteadySync does that from version 2.5.0, so that there is one icon for both.
 - The status file moved into `NearDiskCache`, so that backup programs that skip that folder don't copy it over and over.
 
-## 0.5.0 (unreleased)
+## 0.5.0
 
 - An icon next to the clock shows whether everything is on the NAS, still being saved, or whether the NAS can't be reached. A click shows the details.
 - Windows shows a notification if a file wasn't saved completely. If "do not disturb" is on, you get it afterwards.
@@ -19,7 +19,7 @@
 - Saving many small files is faster, because the NAS is asked less.
 - A program that empties a file without the right to write to it no longer keeps others out.
 
-## 0.4.0 (unreleased)
+## 0.4.0
 
 - You can save, rename and delete on the drive. A program hears that a file is saved once the NAS has it.
 - Files that a program is editing are locked on the NAS.
@@ -27,7 +27,7 @@
 - The index waits when it is busy. Before, opening a file could fail in rare cases.
 - Files added right after a new folder always show up. Before, some only did once you opened the folder.
 
-## 0.3.0 (unreleased)
+## 0.3.0
 
 - Thumbnails can be prepared in the background, so that folders show them right away. This is off until you turn it on.
 - Thumbnails that still have to be made appear faster, and need less data for raw photos.
