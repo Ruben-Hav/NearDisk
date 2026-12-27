@@ -82,8 +82,8 @@ struct Running {
 
 impl Running {
     fn start(config: Config) -> Result<Self> {
-        // Version 0.1 kept its index here.
-        for old in ["index.db", "index.db-wal", "index.db-shm"] {
+        // Older versions kept these here.
+        for old in ["index.db", "index.db-wal", "index.db-shm", "status.json"] {
             let _ = fs::remove_file(config::data_dir().join(old));
         }
         let folder = config::cache_dir();

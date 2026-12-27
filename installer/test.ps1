@@ -8,7 +8,7 @@ function Check([string]$what, [scriptblock]$test, [int]$seconds = 30) {
         try { if (& $test) { return "ok: $what" } } catch { }
         Start-Sleep -Milliseconds 250
     } while ((Get-Date) -lt $end)
-    Get-Content "$data\neardisk.log", "$data\status.json" -ErrorAction SilentlyContinue
+    Get-Content "$data\neardisk.log", "$data\NearDiskCache\status.json" -ErrorAction SilentlyContinue
     Get-ScheduledTask NearDisk -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo | Out-Host
     Get-ChildItem "$env:ProgramFiles\NearDisk" -ErrorAction SilentlyContinue | Out-Host
     throw "failed: $what"
@@ -79,7 +79,7 @@ public static class Tray {
 '@
 
 $data = "$env:LOCALAPPDATA\NearDisk"
-function Incomplete { @((Get-Content "$data\status.json" | ConvertFrom-Json).incomplete) }
+function Incomplete { @((Get-Content "$data\NearDiskCache\status.json" | ConvertFrom-Json).incomplete) }
 $source = New-Item -ItemType Directory "$env:RUNNER_TEMP\share"
 foreach ($i in 1..40) {
     $folder = New-Item -ItemType Directory "$source\Folder $($i % 7)\Sub $i"
@@ -112,7 +112,7 @@ Stop-Process -Name neardisk-settings
 Check 'another program can share the icon' { [Tray]::SendCard('{"title":"Backup","state":"Fine"}') -eq 1 -and [Tray]::SendCard('?') -eq 0 }
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
-Check 'files are kept on this PC' { (Get-Content "$data\status.json" | ConvertFrom-Json).cached -gt 20MB }
+Check 'files are kept on this PC' { (Get-Content "$data\NearDiskCache\status.json" | ConvertFrom-Json).cached -gt 20MB }
 Check 'Windows has a thumbnail that nobody asked for' { [Thumbnails]::Kept('N:\picture.png') } 60
 $file = Get-ChildItem $source -Recurse -File -Filter *.bin | Select-Object -Last 1
 $copy = 'N:' + $file.FullName.Substring("$source".Length)

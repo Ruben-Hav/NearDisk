@@ -1,6 +1,6 @@
 //! What the background app is doing, shared with the settings window as a file.
 
-use crate::config::data_dir;
+use crate::config::cache_dir;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
@@ -42,8 +42,9 @@ pub struct Status {
     pub updated: u64,
 }
 
+/// In the folder that backup programs skip, because this changes all the time.
 fn path() -> PathBuf {
-    data_dir().join("status.json")
+    cache_dir().join("status.json")
 }
 
 impl Status {
@@ -52,7 +53,7 @@ impl Status {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        fs::create_dir_all(data_dir())?;
+        fs::create_dir_all(cache_dir())?;
         let temporary = path().with_extension("tmp");
         fs::write(&temporary, serde_json::to_vec(self)?)?;
         Ok(fs::rename(temporary, path())?)

@@ -3,6 +3,7 @@
 ## 0.6.0 (unreleased)
 
 - Another program can show its status in the same icon and panel. The backup program SteadySync does that from version 2.5.0, so that there is one icon for both.
+- The status file moved into `NearDiskCache`, so that backup programs that skip that folder don't copy it over and over.
 
 ## 0.5.0 (unreleased)
 
