@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 (unreleased)
+
+- NearDisk also starts on a PC that doesn't have the Visual C++ runtime from Microsoft.
+
 ## 0.6.0 (unreleased)
 
 - Another program can show its status in the same icon and panel. The backup program SteadySync does that from version 2.5.0, so that there is one icon for both.

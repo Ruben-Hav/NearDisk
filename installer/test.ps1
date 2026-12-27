@@ -95,6 +95,12 @@ New-SmbShare -Name neardisk-test -Path $source -FullAccess ([Security.Principal.
 New-Item -ItemType Directory -Force $data | Out-Null
 "share = '\\localhost\neardisk-test'`nletter = 'N'`nlabel = 'Test'`nthumbnails = true" | Set-Content "$data\config.toml" -Encoding ascii
 
+foreach ($name in 'neardisk', 'neardisk-settings') {
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\target\release\$name.exe")) -match '(?i)vcruntime\d+\.dll') {
+        throw "failed: $name needs a library that not every PC has"
+    }
+}
+'ok: the programs need no other files'
 $setup = Start-Process dist\NearDisk-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
 if ($setup.ExitCode) { throw "Setup failed with code $($setup.ExitCode)" }
 Check 'the scheduled task exists' { Get-ScheduledTask NearDisk }
