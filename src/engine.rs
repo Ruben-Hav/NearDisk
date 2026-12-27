@@ -577,12 +577,11 @@ impl Engine {
             // also reports what this PC changed, and there is no telling the difference.
             let _ = self.index.stamp(file.id);
         }
-        if entry.listed != 0 {
-            // Changes come in bursts; read a folder once for many of them.
-            let recent = now() - entry.listed < 2000;
-            let delay = Duration::from_millis(if recent { 1000 } else { 250 });
-            self.queue_read(folder, delay, false, true);
-        }
+        // Changes come in bursts; read a folder once for many of them. One that was never read can
+        // be on its way right now, without this change.
+        let recent = now() - entry.listed < 2000;
+        let delay = Duration::from_millis(if recent { 1000 } else { 250 });
+        self.queue_read(folder, delay, false, true);
     }
 
     /// Called when a request failed, so that a lost connection is noticed right away.
@@ -707,6 +706,18 @@ mod tests {
         assert_eq!(code(r"\nope\file.txt"), Some(3));
         // A file can't contain anything. Windows says the same for C:.
         assert_eq!(code(r"\a\b\c\deep.txt\x"), Some(3));
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_report_about_a_folder_that_is_new_is_not_ignored() {
+        let fixture = Fixture::new("new");
+        let engine = &fixture.engine;
+        let folder = engine.find("a").unwrap();
+        assert_eq!(folder.listed, 0);
+        // Another thread can be reading the folder at this moment, from before the change.
+        engine.changed_on_nas(r"a\new.txt");
+        assert!(engine.queue.lock().unwrap().soon[&folder.id].confirm);
         fixture.finish();
     }
 
