@@ -3,7 +3,7 @@
 ## 0.5.0 (unreleased)
 
 - An icon next to the clock shows whether everything is on the NAS, still being saved, or whether the NAS can't be reached. A click shows the details.
-- Windows shows a notification if a file wasn't saved completely.
+- Windows shows a notification if a file wasn't saved completely. If "do not disturb" is on, you get it afterwards.
 - Files give an error when the NAS can't be reached, instead of a copy that may be old.
 - A folder is checked for as long as it is open. Before, that only happened when you opened it.
 - Saving many small files is faster, because the NAS is asked less.

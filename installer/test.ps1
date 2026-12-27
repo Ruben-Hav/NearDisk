@@ -122,20 +122,24 @@ Remove-Item "$source\Folder 2" -Recurse
 Check 'a removed folder disappears' { -not (Test-Path 'N:\Folder 2') }
 $tree = Tree N:\
 Check 'everything was read' { $tree -eq (Tree "$source") }
-$broken = [IO.FileStream]::new('N:\broken.bin', 'Create', 'Write', 'None', 1)
+$broken = [IO.FileStream]::new('N:\broken.bin', 'Create', 'Write', 'ReadWrite', 1)
 $broken.Write($bytes, 0, 10)
-Stop-Service LanmanServer -Force
-try { $broken.Write($bytes, 0, $bytes.Length) } catch { Write-Output "writing: $_" }
-try { $broken.Close() } catch { Write-Output "closing: $_" }
+$lock = [IO.File]::Open("$source\broken.bin", 'Open', 'ReadWrite', 'ReadWrite')
+$lock.Lock(10, 1MB)
+$broken.Write($bytes, 0, 1000)
+$broken.Close()
+$lock.Close()
 Check 'a file that was not saved completely is reported' {
     (Incomplete) -contains 'broken.bin' -and (Select-String 'get everything of broken.bin' "$data\neardisk.log")
 }
+Remove-Item N:\broken.bin
+Check 'and not any more after deleting it' { (Incomplete).Count -eq 0 }
+Stop-Service LanmanServer -Force
 Check 'a kept file gives an error without the server' {
     try { [IO.File]::ReadAllBytes($copy) | Out-Null; $false } catch [IO.IOException] { $true }
 }
 Check 'folders still show without the server' { (Get-ChildItem N:\).Count -eq (Get-ChildItem "$source").Count }
 Start-Service LanmanServer
-Check 'and not any more after deleting it' { Remove-Item N:\broken.bin -ErrorAction SilentlyContinue; (Incomplete).Count -eq 0 } 90
 Check 'kept files open again with the server' { (Tree N:\) -eq $tree } 90
 Set-Content "$source\back.txt" 'back'
 Check 'it goes on when the server is back' { (Get-Content N:\back.txt) -eq 'back' } 90

@@ -23,7 +23,7 @@ The first index is built in the background. You can use the drive in the meantim
 ## Good to know
 
 - The icon next to the clock shows whether everything is on the NAS, still being saved, or whether the NAS can't be reached. Windows can hide it behind the **^**; drag it out to always see it.
-- A program hears that a file is saved once the NAS has it. If the connection breaks right then, you get a notification with the name of the file.
+- A program hears that a file is saved once the NAS has it. If the connection breaks right then, you get a notification with the name of the file, and the icon shows a **!** until you save it again.
 - When the NAS can't be reached, you still see your folders, but files give an error instead of a copy that may be old.
 - A file that a program is editing is locked on the NAS too. Locks on only part of a file, which some databases use, only work between programs on your PC.
 - Permissions can't be changed through the drive.
