@@ -29,10 +29,14 @@ use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
 
 /// Pieces to send at once, for all files together.
 const SENDERS: usize = 16;
-/// Small writes are combined into pieces of this size.
-const PIECE: usize = 1 << 20;
+/// Writes are combined into pieces up to this size. In testing, a NAS took a growing file faster
+/// in a few large pieces than in many small ones.
+const PIECE: usize = 4 << 20;
 /// How many pieces of one file can be on their way.
-const PIECES: usize = 8;
+const PIECES: usize = 4;
+/// A file that gets this much larger is given its new size first, which makes writing it faster.
+/// For smaller ones, that isn't worth the time it takes.
+const LARGE: u64 = 2 << 20;
 /// How much can be on its way for all files together, as long as each file has something.
 const MEMORY: usize = 64 << 20;
 /// A changed file is read in parts of this size.
@@ -458,7 +462,7 @@ impl Writer {
             let piece = state.piece.get_or_insert_with(|| Piece {
                 file: held.file.clone(),
                 start,
-                data: Vec::with_capacity(if data.len() > PIECE / 8 { PIECE } else { 0 }),
+                data: Vec::new(),
             });
             piece.data.extend_from_slice(data);
             if piece.data.len() >= PIECE || state.flying.is_empty() {
@@ -565,9 +569,14 @@ impl Writer {
         let mut state = held.edit.state.lock().unwrap();
         state.check()?;
         if size > state.item.size {
-            // Copying starts with this. Writing makes the file larger by itself, so usually the
-            // NAS doesn't have to be asked separately.
+            // Copying starts with this.
             state.grow = Some(held.file.clone());
+            if size - state.item.size >= LARGE {
+                state.item.size = size;
+                state.changed();
+                drop(self.settle(&held.edit, state)?);
+                return Ok(());
+            }
         } else {
             state = self.settle(&held.edit, state)?;
             if size < state.item.size {
@@ -733,7 +742,13 @@ impl Writer {
         let edit = held.edit.clone();
         let state = self.settle_last(&edit);
         let (modified, edits) = (state.modified, state.edits);
+        // A NAS only updates the date when Windows really closes the file there, which can be ten
+        // seconds from now. This way, it is the date that the program saw from the start.
+        let date = (state.changes > 0 && !state.dated).then_some(state.item.written);
         drop(state);
+        if let Some(date) = date.filter(|_| modified && held.allows(FILE_WRITE_ATTRIBUTES)) {
+            let _ = held.file.set_basic(0, [0, 0, date]);
+        }
         if modified {
             let entry = self.engine.index.by_id(edit.id).ok().flatten();
             let parent = entry.as_ref().map_or(0, |entry| entry.parent);
@@ -1139,6 +1154,7 @@ mod tests {
     #[test]
     fn dates_and_attributes_stay_as_set() {
         let fixture = Fixture::new("dates", false);
+        let writer = &fixture.writer;
         let (entry, held) = fixture.create("a.txt");
         fixture.write(&held, b"one", 0);
         let date = 131_000_000_000_000_000;
@@ -1153,10 +1169,19 @@ mod tests {
         assert_eq!(item.created, date - 1000);
         fixture.assert_known("a.txt");
 
+        // Without that, it is the time of the last write, as the program saw it.
+        let (entry, held) = fixture.create("b.txt");
+        fixture.write(&held, b"one", 0);
+        let seen = writer.view(entry.id).unwrap().written;
+        thread::sleep(Duration::from_millis(50));
+        writer.release(held);
+        let item = fixture.engine.find("b.txt").unwrap().item;
+        assert_eq!(item.written, seen);
+        fixture.assert_known("b.txt");
+
         let folder = fixture.create_folder("folder");
         let held = fixture.writer.hold(&folder, READ_WRITE).unwrap();
         let system = FILE_ATTRIBUTE_SYSTEM;
-        let writer = &fixture.writer;
         writer.set_basic(&held, Some(system), [0; 3]).unwrap();
         writer.release(held);
         let folder = fixture.engine.find("folder").unwrap();

@@ -38,8 +38,8 @@ const RESCAN_AFTER: i64 = 6 * 3600 * 1000;
 const CONFIRM_AFTER: Duration = Duration::from_secs(11);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 const MAX_NOTES: usize = 10_000;
-/// The NAS also reports what this drive changed itself, up to this much later.
-const OWN_REPORTS: i64 = 10_000;
+/// How long to remember which files programs on this PC changed (ms).
+const REMEMBER: i64 = 10_000;
 
 /// A change to pass on to Windows, so open Explorer windows update.
 pub struct Note {
@@ -252,7 +252,7 @@ impl Engine {
     pub fn wrote(&self, file: i64) {
         let mut written = self.written.lock().unwrap();
         if written.len() > 1000 {
-            written.retain(|_, time| now() - *time < OWN_REPORTS);
+            written.retain(|_, time| now() - *time < REMEMBER);
         }
         written.insert(file, now());
     }
@@ -572,9 +572,9 @@ impl Engine {
         let name = path.rsplit('\\').next().unwrap_or(path);
         if let Ok(Some(file)) = self.index.child(folder, name)
             && !file.is_dir()
-            && !self.wrote_since(file.id, now() - OWN_REPORTS)
         {
-            // Its size and date can still be the same, so the listing may not show it.
+            // Its size and date can still be the same, so the listing may not show it. The NAS
+            // also reports what this PC changed, and there is no telling the difference.
             let _ = self.index.stamp(file.id);
         }
         if entry.listed != 0 {

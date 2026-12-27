@@ -166,7 +166,7 @@ fn rights(granted: u32) -> u32 {
     if granted & WRITE != 0 {
         // Being allowed to only add something at the end doesn't combine with going past
         // Windows' cache.
-        rights |= FILE_WRITE_DATA;
+        rights |= FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
     }
     if granted & FILE_EXECUTE != 0 {
         rights |= FILE_READ_DATA;
@@ -264,7 +264,20 @@ impl Drive {
         Ok(())
     }
 
-    /// Opens something that did not exist a moment ago. Another program or device was first.
+    /// Waits until the index knows something that did not exist a moment ago. Another program or
+    /// device was first in creating it.
+    fn wait_for(&self, name: &U16CStr) -> FspResult<()> {
+        let end = Instant::now() + Duration::from_secs(5);
+        while let Err(error) = self.find(name) {
+            if Instant::now() >= end {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// Opens what another program or device just created.
     fn open_after_all(
         &self,
         name: &U16CStr,
@@ -272,14 +285,7 @@ impl Drive {
         granted: u32,
         info: &mut OpenFileInfo,
     ) -> FspResult<Open> {
-        let end = Instant::now() + Duration::from_secs(5);
-        while let Err(error) = self.find(name) {
-            if Instant::now() >= end {
-                return Err(error);
-            }
-            // The index will know about it soon.
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.wait_for(name)?;
         let open = self.open(name, options, granted, info)?;
         if options >> 24 != OPEN && !open.entry.is_dir() {
             let emptied = self.overwrite(&open, 0, false, 0, None, info.as_mut());
@@ -520,6 +526,8 @@ impl FileSystemContext for Drive {
                 return Err(fail(error));
             }
             Err(_) if create_options >> 24 == FAIL => {
+                // Whoever is told that it exists also has to be able to see it.
+                let _ = self.wait_for(name);
                 return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION));
             }
             Err(_) => return self.open_after_all(name, create_options, granted_access, info),
