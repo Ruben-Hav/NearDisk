@@ -41,6 +41,11 @@ const MOVE: usize = 2;
 /// The icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
+/// While "do not disturb" is on, Windows drops a notification at once and doesn't keep it. Then
+/// it is given again, until it was really shown.
+const DROPPED: Duration = Duration::from_secs(1);
+const TELL_AGAIN: Duration = Duration::from_secs(60);
+
 /// Colors as Windows wants them: blue, green, red.
 const BACKGROUND: u32 = 0x202020;
 const TITLE: u32 = 0x2b2b2b;
@@ -262,6 +267,10 @@ struct Panel {
     added: Cell<bool>,
     /// The number of the message that says that there is a new taskbar.
     taskbar: u32,
+    /// The files that were not saved completely and that the user may not know about yet.
+    untold: RefCell<Vec<String>>,
+    /// When Windows last got a notification about them.
+    told: Cell<Option<Instant>>,
     fonts: RefCell<Option<Fonts>>,
     over: Cell<Option<Spot>>,
     hidden: Cell<Option<Instant>>,
@@ -277,6 +286,8 @@ impl Panel {
             drawn: Cell::new((Glyph::Fine, false)),
             added: Cell::new(false),
             taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+            untold: RefCell::default(),
+            told: Cell::new(None),
             fonts: RefCell::default(),
             over: Cell::new(None),
             hidden: Cell::new(None),
@@ -361,8 +372,20 @@ impl Panel {
             }
             unsafe { InvalidateRect(self.window, null(), 0) };
         }
-        if let Some(first) = lost.first() {
-            self.notify(first, lost.len());
+        if !lost.is_empty() {
+            self.untold.borrow_mut().extend(lost);
+            self.notify();
+        }
+    }
+
+    /// Gives a notification again that Windows dropped, unless the files are fine by now.
+    fn notify_again(&self) {
+        if self.told.get().is_some_and(|at| at.elapsed() > TELL_AGAIN) {
+            let incomplete = self.view.borrow().status.incomplete.clone();
+            self.untold
+                .borrow_mut()
+                .retain(|file| incomplete.contains(file));
+            self.notify();
         }
     }
 
@@ -415,11 +438,17 @@ impl Panel {
         }
     }
 
-    fn notify(&self, file: &str, count: usize) {
+    fn notify(&self) {
+        let untold = self.untold.borrow().clone();
+        let Some(file) = untold.first() else {
+            self.told.set(None);
+            return;
+        };
+        self.told.set(Some(Instant::now()));
         let mut data = self.data();
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_WARNING;
-        let more = match count - 1 {
+        let more = match untold.len() - 1 {
             0 => String::new(),
             more => format!(" and {}", files(more).replace("file", "other file")),
         };
@@ -445,12 +474,25 @@ impl Panel {
                     self.open();
                 }
             }
-            NIN_BALLOONUSERCLICK => self.open(),
+            NIN_BALLOONUSERCLICK => {
+                self.forget_told();
+                self.open();
+            }
+            NIN_BALLOONTIMEOUT if self.told.get().is_some_and(|at| at.elapsed() > DROPPED) => {
+                self.forget_told();
+            }
             _ => {}
         }
     }
 
+    fn forget_told(&self) {
+        self.untold.borrow_mut().clear();
+        self.told.set(None);
+    }
+
     fn open(&self) {
+        // It names the files as well.
+        self.forget_told();
         self.place();
         let set = |attribute, value: u32| unsafe {
             let value = &raw const value;
@@ -622,6 +664,7 @@ unsafe extern "system" fn procedure(
         ICON => panel.icon_event(lparam as u32 & 0xffff),
         UPDATE => panel.update(),
         WM_TIMER if wparam == REFRESH => {
+            panel.notify_again();
             // Only needed for a new taskbar, or one with another color.
             if !panel.added.get() || panel.drawn.get().1 != light_taskbar() {
                 panel.update_icon();
