@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+- You can save, rename and delete on the drive. A program hears that a file is saved once the NAS has it.
+- Files that a program is editing are locked on the NAS.
+- The window shows files that weren't saved completely because the connection broke.
+- The index waits when it is busy. Before, opening a file could fail in rare cases.
+- Files added right after a new folder always show up. Before, some only did once you opened the folder.
+
 ## 0.3.0 (unreleased)
 
 - Thumbnails can be prepared in the background, so that folders show them right away. This is off until you turn it on.
