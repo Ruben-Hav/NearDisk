@@ -18,6 +18,7 @@ use neardisk::{
     stop_name,
     thumbs::{self, Thumbnails},
     win,
+    write::Writer,
 };
 use std::{
     fs,
@@ -73,6 +74,7 @@ struct Running {
     mount: Option<Mount>,
     engine: Arc<Engine>,
     fetcher: Arc<Fetcher>,
+    writer: Arc<Writer>,
     thumbnails: Option<Arc<Thumbnails>>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -93,7 +95,8 @@ impl Running {
             .filter(|_| limit > 0);
         let engine = Engine::new(index, Nas::new(&config.share));
         let fetcher = Fetcher::new(engine.clone(), cache);
-        let mount = Mount::new(&config, engine.clone(), fetcher.clone())?;
+        let writer = Writer::new(engine.clone());
+        let mount = Mount::new(&config, engine.clone(), fetcher.clone(), writer.clone())?;
         log(&format!(
             "drive {}: started{}",
             config.letter,
@@ -105,6 +108,7 @@ impl Running {
         ));
         let mut threads = engine.start();
         threads.extend(fetcher.start());
+        threads.extend(writer.start());
         let mut thumbnails = None;
         if config.thumbnails {
             match Thumbnails::start(engine.clone(), fetcher.clone(), config.letter) {
@@ -123,6 +127,7 @@ impl Running {
             mount: Some(mount),
             engine,
             fetcher,
+            writer,
             thumbnails,
             threads,
         })
@@ -133,12 +138,21 @@ impl Running {
             thumbnails.stop();
         }
         self.mount = None;
+        // What was still on its way first has to arrive.
+        self.writer.stop();
+        self.log_lost();
         self.engine.stop();
         self.fetcher.stop();
         if let Err(error) = join(self.threads, Duration::from_secs(5)) {
             log(&format!("stopping: {error}"));
         }
         log(&format!("drive {}: stopped", self.config.letter));
+    }
+
+    fn log_lost(&self) {
+        for path in self.writer.lost() {
+            log(&format!("the NAS didn't get everything of {path}"));
+        }
     }
 
     fn status(&self) -> Status {

@@ -38,6 +38,8 @@ const RESCAN_AFTER: i64 = 6 * 3600 * 1000;
 const CONFIRM_AFTER: Duration = Duration::from_secs(11);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 const MAX_NOTES: usize = 10_000;
+/// The NAS also reports what this drive changed itself, up to this much later.
+const OWN_REPORTS: i64 = 10_000;
 
 /// A change to pass on to Windows, so open Explorer windows update.
 pub struct Note {
@@ -78,6 +80,31 @@ impl Queue {
     }
 }
 
+/// What programs on this PC are changing, so that nothing else puts back how it was before.
+#[derive(Default)]
+struct Own {
+    /// How many changes are going on in a folder, and when the last one ended.
+    folders: HashMap<i64, (usize, Instant)>,
+}
+
+/// While this exists, listings of these folders are not used: they could be from before.
+pub struct Changing<'a> {
+    engine: &'a Engine,
+    folders: Vec<i64>,
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        let mut own = self.engine.own.lock().unwrap();
+        for folder in &self.folders {
+            if let Some((active, ended)) = own.folders.get_mut(folder) {
+                *active -= 1;
+                *ended = Instant::now();
+            }
+        }
+    }
+}
+
 pub struct Engine {
     pub index: Index,
     pub nas: Nas,
@@ -85,6 +112,9 @@ pub struct Engine {
     /// Signals new work and finished folders.
     changed: Condvar,
     notes: Mutex<Vec<Note>>,
+    own: Mutex<Own>,
+    /// When programs on this PC last changed a file.
+    written: Mutex<HashMap<i64, i64>>,
     online: AtomicBool,
     /// A request failed as if the NAS is gone, so check that now.
     doubt: AtomicBool,
@@ -108,6 +138,8 @@ impl Engine {
             queue: Mutex::default(),
             changed: Condvar::new(),
             notes: Mutex::default(),
+            own: Mutex::default(),
+            written: Mutex::default(),
             online: AtomicBool::new(true),
             doubt: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -164,7 +196,7 @@ impl Engine {
                 io::Error::from_raw_os_error(2) // file not found
             };
             if !current.is_dir() {
-                return Err(missing);
+                return Err(io::Error::from_raw_os_error(3));
             }
             let mut child = self.index.child(current.id, part).map_err(other)?;
             if child.is_none() && current.listed == 0 {
@@ -178,6 +210,66 @@ impl Engine {
             current = child;
         }
         Ok(current)
+    }
+
+    /// The folder that something is in or will be in, and its name.
+    pub fn parent_of(&self, path: &str) -> io::Result<(Entry, String)> {
+        let (parent, name) = path.rsplit_once('\\').unwrap_or(("", path));
+        let invalid = || io::Error::from_raw_os_error(123); // invalid name
+        if name.is_empty() {
+            return Err(invalid());
+        }
+        let missing = |error: io::Error| match error.raw_os_error() {
+            Some(2) => io::Error::from_raw_os_error(3), // path not found
+            _ => error,
+        };
+        let folder = self.find(parent).map_err(missing)?;
+        folder
+            .is_dir()
+            .then(|| (folder, name.to_string()))
+            .ok_or_else(|| io::Error::from_raw_os_error(3))
+    }
+
+    /// Call this before changing something in these folders, and keep the result until the index
+    /// knows about it.
+    pub fn changing(&self, folders: &[i64]) -> Changing<'_> {
+        let mut own = self.own.lock().unwrap();
+        if own.folders.len() > 1000 {
+            // No listing takes this long.
+            own.folders
+                .retain(|_, (active, ended)| *active > 0 || ended.elapsed() < RETRY_AFTER);
+        }
+        for folder in folders {
+            own.folders.entry(*folder).or_insert((0, Instant::now())).0 += 1;
+        }
+        Changing {
+            engine: self,
+            folders: folders.to_vec(),
+        }
+    }
+
+    /// Call this when the index knows the result of writing to a file.
+    pub fn wrote(&self, file: i64) {
+        let mut written = self.written.lock().unwrap();
+        if written.len() > 1000 {
+            written.retain(|_, time| now() - *time < OWN_REPORTS);
+        }
+        written.insert(file, now());
+    }
+
+    /// Whether a program on this PC changed the file at this time or later. Only knows about the
+    /// last few seconds.
+    pub fn wrote_since(&self, file: i64, time: i64) -> bool {
+        let written = self.written.lock().unwrap();
+        written.get(&file).is_some_and(|written| *written >= time)
+    }
+
+    /// An error if the NAS can't be reached, so that nobody has to wait for Windows to notice.
+    pub fn reachable(&self) -> io::Result<()> {
+        if self.online() {
+            return Ok(());
+        }
+        Err(io::Error::from_raw_os_error(1232)) // host unreachable
     }
 
     fn entry(&self, id: i64) -> io::Result<Entry> {
@@ -292,9 +384,7 @@ impl Engine {
 
     /// Returns whether new folders were found.
     fn read_now(&self, folder: i64) -> io::Result<bool> {
-        if !self.online() {
-            return Err(io::Error::from_raw_os_error(1232)); // host unreachable
-        }
+        self.reachable()?;
         let gone = || io::Error::from_raw_os_error(3);
         let path = self
             .index
@@ -302,21 +392,39 @@ impl Engine {
             .map_err(other)?
             .ok_or_else(gone)?;
         let before = self.entry(folder)?;
-        let started = now();
-        let items = match self.nas.list(&path) {
-            Ok(items) => items,
-            Err(error) => {
-                // Deleted on the NAS: reading the parent folder cleans it up here.
-                if matches!(error.raw_os_error(), Some(2 | 3)) && folder != ROOT {
-                    self.read_soon(before.parent, Duration::ZERO);
+        let mut tries = 0;
+        let changes = loop {
+            let (started, clock) = (now(), Instant::now());
+            let items = match self.nas.list(&path) {
+                Ok(items) => items,
+                Err(error) => {
+                    // Deleted on the NAS: reading the parent folder cleans it up here.
+                    if matches!(error.raw_os_error(), Some(2 | 3)) && folder != ROOT {
+                        self.read_soon(before.parent, Duration::ZERO);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            // Nothing in this folder can change through the drive while this is held.
+            let own = self.own.lock().unwrap();
+            let changed = own.folders.get(&folder);
+            if changed.is_some_and(|(active, ended)| *active > 0 || *ended >= clock) {
+                drop(own);
+                tries += 1;
+                if before.listed != 0 || tries > 20 {
+                    // Busy. Look again later.
+                    self.read_soon(folder, Duration::from_secs(1));
+                    return Ok(false);
+                }
+                // Someone is waiting to see this folder for the first time.
+                thread::sleep(Duration::from_millis(50));
+                continue;
             }
+            break self
+                .index
+                .apply_listing(folder, items, started)
+                .map_err(other)?;
         };
-        let changes = self
-            .index
-            .apply_listing(folder, items, started)
-            .map_err(other)?;
         let new_folders = changes
             .iter()
             .any(|c| c.directory && c.action == Action::Added);
@@ -464,6 +572,7 @@ impl Engine {
         let name = path.rsplit('\\').next().unwrap_or(path);
         if let Ok(Some(file)) = self.index.child(folder, name)
             && !file.is_dir()
+            && !self.wrote_since(file.id, now() - OWN_REPORTS)
         {
             // Its size and date can still be the same, so the listing may not show it.
             let _ = self.index.stamp(file.id);

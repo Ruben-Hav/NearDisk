@@ -1754,6 +1754,7 @@ dependencies = [
  "toml",
  "windows-sys 0.101.0",
  "winfsp",
+ "winfsp-sys",
  "winresource",
  "xxhash-rust",
 ]

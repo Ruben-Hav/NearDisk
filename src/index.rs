@@ -24,7 +24,7 @@ const SCHEMA: i64 = 2;
 const COLUMNS: &str = "id,parent,name,attrs,size,created,accessed,written,changed,listed,stamp";
 
 /// A file or folder as the NAS reported it. Times are Windows FILETIMEs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
     pub name: String,
     pub attrs: u32,
@@ -476,6 +476,83 @@ impl Index {
         Ok(())
     }
 
+    /// Adds a file or folder that was just created. A new folder is known to be empty.
+    pub fn add(&self, parent: i64, item: &Item) -> Result<Entry> {
+        let mut db = self.writer.lock().unwrap();
+        let tx = db.transaction()?;
+        let key = fold(&item.name);
+        // It can't have existed, so anything the index still has is outdated.
+        forget_child(&tx, parent, &key, None)?;
+        let listed = if item.attrs & DIRECTORY != 0 {
+            now()
+        } else {
+            0
+        };
+        tx.prepare_cached(
+            "INSERT INTO entries(parent,fold,name,attrs,size,created,accessed,written,changed,listed,stamp)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        )?
+        .execute(params![
+            parent,
+            key,
+            item.name,
+            item.attrs,
+            item.size as i64,
+            item.created as i64,
+            item.accessed as i64,
+            item.written as i64,
+            item.changed as i64,
+            listed,
+            now()
+        ])?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        *self.totals.lock().unwrap() = None;
+        self.by_id(id)?.context("the new entry is gone")
+    }
+
+    /// Updates everything but the name, after a program changed the file.
+    pub fn set_item(&self, id: i64, item: &Item) -> Result<()> {
+        self.writer
+            .lock()
+            .unwrap()
+            .prepare_cached(
+                "UPDATE entries SET attrs=?2,size=?3,created=?4,accessed=?5,written=?6,changed=?7,
+                 stamp=max(stamp+1,?8) WHERE id=?1",
+            )?
+            .execute(params![
+                id,
+                item.attrs,
+                item.size as i64,
+                item.created as i64,
+                item.accessed as i64,
+                item.written as i64,
+                item.changed as i64,
+                now()
+            ])?;
+        *self.totals.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// Moves an entry with everything below it, in place of what already had that name.
+    pub fn rename(&self, id: i64, parent: i64, name: &str) -> Result<()> {
+        let mut db = self.writer.lock().unwrap();
+        let tx = db.transaction()?;
+        let key = fold(name);
+        forget_child(&tx, parent, &key, Some(id))?;
+        tx.prepare_cached("UPDATE entries SET parent=?2,fold=?3,name=?4 WHERE id=?1")?
+            .execute(params![id, parent, key, name])?;
+        tx.commit()?;
+        *self.totals.lock().unwrap() = None;
+        Ok(())
+    }
+
+    pub fn remove(&self, id: i64) -> Result<()> {
+        forget(&self.writer.lock().unwrap(), id)?;
+        *self.totals.lock().unwrap() = None;
+        Ok(())
+    }
+
     /// Makes everything cached of a file outdated.
     pub fn stamp(&self, id: i64) -> Result<()> {
         self.writer
@@ -555,6 +632,23 @@ impl Index {
             .unwrap()
             .execute("INSERT OR REPLACE INTO meta VALUES(?1,?2)", [key, value])?;
         Ok(())
+    }
+}
+
+/// Removes what has this name in a folder, unless that is `except`.
+fn forget_child(
+    db: &Connection,
+    parent: i64,
+    key: &str,
+    except: Option<i64>,
+) -> rusqlite::Result<()> {
+    let old: Option<i64> = db
+        .prepare_cached("SELECT id FROM entries WHERE parent=?1 AND fold=?2")?
+        .query_row(params![parent, key], |r| r.get(0))
+        .optional()?;
+    match old {
+        Some(old) if Some(old) != except => forget(db, old),
+        _ => Ok(()),
     }
 }
 

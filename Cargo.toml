@@ -31,6 +31,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.2"
 winfsp = "0.13.3"
+winfsp-sys = "0.12.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dependencies.windows-sys]

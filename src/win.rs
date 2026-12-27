@@ -1,7 +1,7 @@
 //! Small safe wrappers around the Windows calls used in more than one place.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, c_void},
     fs::File,
     io,
     os::windows::{ffi::OsStrExt, io::FromRawHandle},
@@ -20,11 +20,11 @@ use windows_sys::Win32::{
             SaferComputeTokenFromLevel, SaferCreateLevel,
         },
         Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            ConvertStringSidToSidW,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
         },
-        GetTokenInformation, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
+        DACL_SECURITY_INFORMATION, GetTokenInformation, SID_AND_ATTRIBUTES, SetTokenInformation,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
     },
     System::Pipes::CreatePipe,
     System::SystemServices::SE_GROUP_INTEGRITY,
@@ -150,6 +150,40 @@ pub fn security_descriptor(sddl: &str) -> io::Result<Vec<u8>> {
         LocalFree(descriptor.cast());
         Ok(bytes)
     }
+}
+
+/// Whether a descriptor allows the same people the same things as our own. Some programs only
+/// want to put back what they found.
+///
+/// # Safety
+/// `new` must point to a valid security descriptor.
+pub unsafe fn same_permissions(new: *const c_void, own: &[u8]) -> bool {
+    let rules = |descriptor: *const c_void| unsafe {
+        let mut text = ptr::null_mut();
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor.cast_mut().cast(),
+            1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            ptr::null_mut(),
+        );
+        if ok == 0 {
+            return None;
+        }
+        let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let all = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        // Whether the rules came from the folder above makes no difference.
+        let mut rules: Vec<_> = all
+            .split('(')
+            .skip(1)
+            .map(|rule| rule.replace("ID", "").replace("OICI", ""))
+            .collect();
+        rules.sort();
+        Some(rules)
+    };
+    // Without any rules in it, it is about the owner or something else we don't have.
+    rules(new).is_some_and(|new| !new.is_empty() && Some(new) == rules(own.as_ptr().cast()))
 }
 
 fn check(ok: i32) -> io::Result<()> {

@@ -1,4 +1,4 @@
-//! Reading from the share through Windows' own SMB client.
+//! Reading and writing on the share through Windows' own SMB client.
 
 use crate::{
     index::Item,
@@ -10,13 +10,26 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     ptr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::*,
     System::IO::{GetOverlappedResult, OVERLAPPED},
 };
+
+/// How long to wait for something else that has a file open. That can be NearDisk itself, which
+/// may be reading ahead or closing it at that moment.
+const PATIENCE: Duration = Duration::from_secs(1);
+pub const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// What a program may do with a file, and what others may do with it in the meantime. The NAS
+/// gets to know both, so a file that is locked here is locked for other devices as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub rights: u32,
+    pub share: u32,
+}
 
 pub struct Nas {
     root: PathBuf,
@@ -243,6 +256,41 @@ impl Nas {
         open(&self.path(relative), GENERIC_READ, flags).map(NasFile)
     }
 
+    /// Opens a file or folder the way a program did.
+    pub fn open_as(&self, relative: &str, access: Access) -> io::Result<NasFile> {
+        let flags = self.direct() | FILE_FLAG_BACKUP_SEMANTICS;
+        let path = self.path(relative);
+        patiently(&[ERROR_SHARING_VIOLATION], || {
+            open_with(&path, access, OPEN_EXISTING, flags).map(NasFile)
+        })
+    }
+
+    /// Creates a file. Fails if there already is something with that name.
+    pub fn create(&self, relative: &str, access: Access, attributes: u32) -> io::Result<NasFile> {
+        let flags = self.direct() | attributes;
+        let path = self.path(relative);
+        // A file with this name that was just deleted can still be on its way out.
+        patiently(&[ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED], || {
+            open_with(&path, access, CREATE_NEW, flags).map(NasFile)
+        })
+    }
+
+    pub fn create_folder(&self, relative: &str) -> io::Result<()> {
+        let path = wide(self.path(relative));
+        patiently(&[ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED], || {
+            check(unsafe { CreateDirectoryW(path.as_ptr(), ptr::null()) })
+        })
+    }
+
+    /// Past Windows' own cache. What was written is then really on the NAS, and a problem is
+    /// reported right away. A local folder, for tests, would only take whole sectors like that.
+    fn direct(&self) -> u32 {
+        match self.server {
+            Some(_) => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+            None => FILE_FLAG_OVERLAPPED,
+        }
+    }
+
     /// Asks which version of a file the NAS has. Much faster than opening it for reading,
     /// because a virus scanner then goes through the whole file first.
     pub fn version(&self, relative: &str) -> io::Result<Version> {
@@ -261,14 +309,39 @@ impl Nas {
     }
 }
 
-fn open(path: &Path, access: u32, flags: u32) -> io::Result<Handle> {
+/// Tries something again for a moment if it fails with one of these errors.
+fn patiently<T>(errors: &[u32], mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let result = action();
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error);
+        if !code.is_some_and(|code| errors.contains(&(code as u32))) || Instant::now() >= end {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open(path: &Path, rights: u32, flags: u32) -> io::Result<Handle> {
+    let share = SHARE_ALL;
+    open_with(path, Access { rights, share }, OPEN_EXISTING, flags)
+}
+
+fn open_with(path: &Path, access: Access, disposition: u32, flags: u32) -> io::Result<Handle> {
     let handle = unsafe {
         CreateFileW(
             wide(path).as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            access.rights,
+            access.share,
             ptr::null(),
-            OPEN_EXISTING,
+            disposition,
             flags,
             ptr::null_mut(),
         )
@@ -301,6 +374,11 @@ pub struct NasFile(Handle);
 
 impl NasFile {
     pub fn version(&self) -> io::Result<Version> {
+        Ok(self.item("")?.version())
+    }
+
+    /// Everything the index keeps about a file or folder.
+    pub fn item(&self, name: &str) -> io::Result<Item> {
         let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
         let mut standard: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
         // SAFETY: both structures match the kind of information asked for.
@@ -321,11 +399,94 @@ impl NasFile {
         if !ok {
             return Err(io::Error::last_os_error());
         }
-        Ok(Version {
+        Ok(Item {
+            name: name.into(),
+            attrs: basic.FileAttributes,
             size: standard.EndOfFile as u64,
+            created: basic.CreationTime as u64,
+            accessed: basic.LastAccessTime as u64,
             written: basic.LastWriteTime as u64,
             changed: basic.ChangeTime as u64,
         })
+    }
+
+    fn set<T>(&self, kind: FILE_INFO_BY_HANDLE_CLASS, value: &T, size: usize) -> io::Result<()> {
+        // SAFETY: every caller passes a structure that matches `kind`, and its size.
+        check(unsafe {
+            SetFileInformationByHandle(self.0.0, kind, ptr::from_ref(value).cast(), size as u32)
+        })
+    }
+
+    pub fn set_size(&self, size: u64) -> io::Result<()> {
+        let value = FILE_END_OF_FILE_INFO {
+            EndOfFile: size as i64,
+        };
+        self.set(FileEndOfFileInfo, &value, size_of_val(&value))
+    }
+
+    /// Changes attributes and dates. Zero leaves one as it is.
+    pub fn set_basic(&self, attributes: u32, dates: [u64; 3]) -> io::Result<()> {
+        let value = FILE_BASIC_INFO {
+            CreationTime: dates[0] as i64,
+            LastAccessTime: dates[1] as i64,
+            LastWriteTime: dates[2] as i64,
+            ChangeTime: 0,
+            FileAttributes: attributes,
+        };
+        self.set(FileBasicInfo, &value, size_of_val(&value))
+    }
+
+    /// Has the NAS delete this once it is closed, or changes that back.
+    pub fn set_delete(&self, delete: bool) -> io::Result<()> {
+        let value = FILE_DISPOSITION_INFO {
+            DeleteFile: u8::from(delete),
+        };
+        patiently(&[ERROR_SHARING_VIOLATION], || {
+            self.set(FileDispositionInfo, &value, size_of_val(&value))
+        })
+    }
+
+    /// Gives it another full path on the same share.
+    pub fn rename(&self, path: &Path, replace: bool) -> io::Result<()> {
+        const NAME: usize = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let name = wide(path);
+        let size = NAME + size_of_val(&name[..]);
+        // u64 because the structure has to be aligned.
+        let mut buffer = vec![0u64; size.div_ceil(8).max(size_of::<FILE_RENAME_INFO>() / 8 + 1)];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the buffer is large enough for the structure with the name behind it.
+        unsafe {
+            (*info).Anonymous.ReplaceIfExists = u8::from(replace);
+            (*info).FileNameLength = size_of_val(&name[..name.len() - 1]) as u32;
+            let target = (&raw mut (*info).FileName).cast::<u16>();
+            ptr::copy_nonoverlapping(name.as_ptr(), target, name.len());
+        }
+        patiently(&[ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED], || {
+            self.set(FileRenameInfo, &buffer[0], size)
+        })
+    }
+
+    /// Has the NAS put what it received on its disks.
+    pub fn flush(&self) -> io::Result<()> {
+        check(unsafe { FlushFileBuffers(self.0.0) })
+    }
+
+    /// Writes all of it, and returns when the NAS has it.
+    pub fn write_at(&self, data: &[u8], offset: u64) -> io::Result<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let left = &data[done..];
+            let length = u32::try_from(left.len()).unwrap_or(u32::MAX);
+            // SAFETY: `left` outlives the write.
+            let written = self.transfer(offset + done as u64, |overlapped| unsafe {
+                WriteFile(self.0.0, left.as_ptr(), length, ptr::null_mut(), overlapped)
+            })?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            done += written;
+        }
+        Ok(())
     }
 
     /// Reads `length` bytes at an offset that is a multiple of 4096. Returns fewer at the end.
@@ -340,38 +501,52 @@ impl NasFile {
 
     /// Returns 0 at the end of the file.
     pub fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+        // SAFETY: the buffer outlives the read.
+        let result = self.transfer(offset, |overlapped| unsafe {
+            ReadFile(
+                self.0.0,
+                buffer.as_mut_ptr(),
+                length,
+                ptr::null_mut(),
+                overlapped,
+            )
+        });
+        match result {
+            Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => Ok(0),
+            result => result,
+        }
+    }
+
+    /// Starts a read or a write, and waits for it.
+    fn transfer(
+        &self,
+        offset: u64,
+        start: impl FnOnce(*mut OVERLAPPED) -> i32,
+    ) -> io::Result<usize> {
         thread_local! {
             static EVENT: io::Result<Handle> = create_event(None);
         }
         EVENT.with(|event| {
             let event = event
                 .as_ref()
-                .map_err(|e| io::Error::new(e.kind(), "no event for reading"))?;
+                .map_err(|e| io::Error::new(e.kind(), "no event for the NAS"))?;
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.Anonymous.Anonymous.Offset = offset as u32;
             overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
             overlapped.hEvent = event.0;
-            let mut read = 0;
-            // SAFETY: the buffer and `overlapped` outlive the read, because every path that
-            // leaves it pending waits for completion below.
+            let mut done = 0;
+            let ok = start(&mut overlapped);
+            // SAFETY: `overlapped` outlives the request, because this waits for its completion
+            // if it was started.
             unsafe {
-                let ok = ReadFile(
-                    self.0.0,
-                    buffer.as_mut_ptr(),
-                    u32::try_from(buffer.len()).unwrap_or(u32::MAX),
-                    ptr::null_mut(),
-                    &mut overlapped,
-                );
                 if (ok != 0 || GetLastError() == ERROR_IO_PENDING)
-                    && GetOverlappedResult(self.0.0, &overlapped, &mut read, 1) != 0
+                    && GetOverlappedResult(self.0.0, &overlapped, &mut done, 1) != 0
                 {
-                    return Ok(read as usize);
+                    return Ok(done as usize);
                 }
             }
-            match io::Error::last_os_error() {
-                e if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => Ok(0),
-                e => Err(e),
-            }
+            Err(io::Error::last_os_error())
         })
     }
 }

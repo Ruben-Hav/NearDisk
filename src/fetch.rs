@@ -85,6 +85,8 @@ struct Source {
     /// Below the share, without a leading backslash.
     path: String,
     file: Mutex<Option<Arc<NasFile>>>,
+    /// Used instead of opening it.
+    lent: Mutex<Option<Arc<NasFile>>>,
     /// When this was last known to be the current version.
     checked: AtomicI64,
     closed: AtomicBool,
@@ -111,6 +113,7 @@ impl Source {
             entry,
             path,
             file: Mutex::default(),
+            lent: Mutex::default(),
             checked: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             held: AtomicBool::new(false),
@@ -193,20 +196,20 @@ impl Pattern {
 /// A file that a program has open.
 pub struct Reader {
     entry: Entry,
-    path: String,
     /// Whether it can be a running program.
     execute: bool,
+    /// The program's own opening on the NAS, if it has one. Others may not be able to open it.
+    lent: Mutex<Option<Arc<NasFile>>>,
     source: Mutex<Option<Arc<Source>>>,
     pattern: Mutex<Pattern>,
 }
 
 impl Reader {
-    /// `path` is below the share, without a leading backslash.
-    pub fn new(entry: Entry, path: String, execute: bool) -> Self {
+    pub fn new(entry: Entry, execute: bool) -> Self {
         Self {
             entry,
-            path,
             execute,
+            lent: Mutex::default(),
             source: Mutex::default(),
             pattern: Mutex::default(),
         }
@@ -214,6 +217,20 @@ impl Reader {
 }
 
 impl Reader {
+    /// Has everything read through this file on the NAS.
+    pub fn lend(&self, file: Arc<NasFile>) {
+        *self.lent.lock().unwrap() = Some(file);
+    }
+
+    /// Lets go of everything on the NAS.
+    pub fn close(&self) {
+        *self.lent.lock().unwrap() = None;
+        if let Some(source) = self.source.lock().unwrap().take() {
+            source.closed.store(true, Relaxed);
+            source.lent.lock().unwrap().take();
+        }
+    }
+
     /// Lets go of an outdated version.
     fn start_over(&self, old: &Arc<Source>) {
         old.closed.store(true, Relaxed);
@@ -228,9 +245,7 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        if let Some(source) = &*self.source.lock().unwrap() {
-            source.closed.store(true, Relaxed);
-        }
+        self.close();
     }
 }
 
@@ -435,11 +450,14 @@ impl Fetcher {
         match result {
             Ok(read) => Ok(read),
             // It changes faster than we can follow. Pass on whatever is there right now.
-            Err(Failure::Changed) => self
-                .engine
-                .nas
-                .open_buffered(&reader.path)?
-                .read_at(buffer, offset),
+            Err(Failure::Changed) => {
+                let lent = reader.lent.lock().unwrap().clone();
+                if let Some(file) = lent {
+                    return file.read_at(buffer, offset);
+                }
+                let path = self.path(reader);
+                self.engine.nas.open(&path)?.read_at(buffer, offset)
+            }
             Err(Failure::Os(code)) => {
                 let error = io::Error::from_raw_os_error(code);
                 self.engine.report(&error);
@@ -454,6 +472,36 @@ impl Fetcher {
         }
     }
 
+    /// Where the file is now, below the share.
+    fn path(&self, reader: &Reader) -> String {
+        let path = self.engine.index.path_of(reader.entry.id);
+        path.ok().flatten().unwrap_or_default()
+    }
+
+    /// Forgets plans to read this file, or anything in this folder, because it is about to be
+    /// moved or deleted. A file that is open on the NAS can get in the way of that.
+    pub fn let_go(&self, path: &str) {
+        let is_other = |source: &Source| {
+            let rest = source.path.get(..path.len());
+            !(rest.is_some_and(|start| start.eq_ignore_ascii_case(path))
+                && matches!(source.path.as_bytes().get(path.len()), None | Some(b'\\')))
+        };
+        let mut state = self.state.lock().unwrap();
+        state.files.retain(|(source, _)| is_other(source));
+        state.later.retain(|(source, _)| is_other(source));
+        state.checks.retain(|source| {
+            // Otherwise it would never be asked again.
+            is_other(source)
+        });
+        state.jobs.retain(|job| match job {
+            Job::Block(source, _) | Job::Hold(source) => {
+                !source.closed.load(Relaxed) || is_other(source)
+            }
+        });
+        let left: HashSet<Key> = state.checks.iter().map(|source| source.key(0)).collect();
+        state.asking.retain(|key| left.contains(key));
+    }
+
     /// The version that this program is reading. It stays the same until that one turns out to be
     /// outdated, so that a program doesn't get a mix of old and new.
     fn source(&self, reader: &Reader) -> Arc<Source> {
@@ -466,7 +514,13 @@ impl Fetcher {
             } else {
                 Purpose::Program
             };
-            Source::new(entry, reader.path.clone(), purpose)
+            let source = Source::new(entry, self.path(reader), purpose);
+            source
+                .lent
+                .lock()
+                .unwrap()
+                .clone_from(&reader.lent.lock().unwrap());
+            source
         })
         .clone()
     }
@@ -547,7 +601,9 @@ impl Fetcher {
     /// does not report every edit, so this has to ask.
     fn check(&self, source: &Source, block: Option<u32>) -> Result<(), Failure> {
         let checked = source.checked.load(Relaxed);
-        if now() - checked <= self.trust || !self.engine.online() {
+        let trusted =
+            now() - checked <= self.trust && !self.engine.wrote_since(source.entry.id, checked);
+        if trusted || !self.engine.online() {
             // Without the NAS, the cache is the best there is.
             return Ok(());
         }
@@ -871,6 +927,12 @@ impl Fetcher {
             return Err(Failure::Os(1232)); // host unreachable
         }
         let time = now();
+        let lent = source.lent.lock().unwrap().clone();
+        if let Some(file) = lent {
+            self.compare(source, file.version()?)?;
+            source.checked.store(time, Relaxed);
+            return Ok(file);
+        }
         let file = if source.entry.stamp == 0 {
             // A virus scanner often reads the whole file first. This way, Windows remembers what
             // it read, and it doesn't have to come from the NAS twice.
@@ -1068,7 +1130,7 @@ mod tests {
         }
 
         fn open(&self, path: &str) -> Reader {
-            Reader::new(self.engine.find(path).unwrap(), path.into(), false)
+            Reader::new(self.engine.find(path).unwrap(), false)
         }
 
         fn read(&self, path: &str, offset: u64, length: usize) -> Vec<u8> {
@@ -1258,7 +1320,7 @@ mod tests {
         let fixture = Fixture::new("program", TRUST, &[("a.exe", 9000)]);
         fixture.read("a.exe", 0, 9000);
         let entry = fixture.engine.find("a.exe").unwrap();
-        let program = Reader::new(entry, "a.exe".into(), true);
+        let program = Reader::new(entry, true);
         let is_free = || {
             let mut options = fs::OpenOptions::new();
             let file = options.read(true).share_mode(0);

@@ -12,6 +12,7 @@ pub mod status;
 pub mod thumbs;
 pub mod watch;
 pub mod win;
+pub mod write;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Names shared between the background app and the settings window. A copy with its own data
