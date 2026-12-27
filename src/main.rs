@@ -173,6 +173,7 @@ impl Running {
             remaining: totals.unlisted,
             bytes: totals.bytes,
             cached: self.fetcher.cached(),
+            incomplete: self.writer.incomplete(),
             thumbnails: self.thumbnails.as_ref().map_or(0, |t| t.left()),
             total_space,
             free_space,
@@ -226,6 +227,9 @@ fn run() -> Result<()> {
         }
         if Instant::now() >= next_status {
             let counting = Instant::now();
+            if let Some(running) = &running {
+                running.log_lost();
+            }
             let mut status = running.as_ref().map(Running::status).unwrap_or_default();
             if running.is_none() {
                 status.state = match (problem.is_empty(), loaded) {

@@ -519,6 +519,7 @@ impl FileSystemContext for Drive {
             share,
         };
         let directory = create_options & DIRECTORY_FILE != 0;
+        self.fetcher.used();
         let created = self.writer.create(&path, access, attributes, directory);
         let (entry, held) = match created {
             Ok(created) => created,
@@ -574,6 +575,7 @@ impl FileSystemContext for Drive {
         constrained: bool,
         info: &mut FileInfo,
     ) -> FspResult<u32> {
+        self.fetcher.used();
         let offset = (!to_end).then_some(offset);
         let written = self.with_held(open, FILE_WRITE_DATA, |held| {
             self.writer

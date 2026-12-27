@@ -224,6 +224,15 @@ impl Writer {
         std::mem::take(&mut self.lost.lock().unwrap())
     }
 
+    /// Files that are still incomplete on the NAS. Saving one again or deleting it solves that.
+    pub fn incomplete(&self) -> Vec<String> {
+        let damaged: Vec<_> = self.damaged.lock().unwrap().iter().copied().collect();
+        damaged
+            .into_iter()
+            .filter_map(|id| self.path(id).ok())
+            .collect()
+    }
+
     /// Waits until the NAS has everything. If that goes wrong now, no program will hear it.
     fn settle_last<'a>(&self, edit: &'a Arc<Edit>) -> MutexGuard<'a, State> {
         let state = edit.state.lock().unwrap();
@@ -1094,6 +1103,7 @@ mod tests {
             fixture.writer.release(held);
             let lost = fixture.writer.lost();
             assert_eq!(lost.len(), usize::from(!tell), "{lost:?}");
+            assert_eq!(fixture.writer.incomplete(), ["report.tmp"]);
             drop(other);
 
             let writer = &fixture.writer;
@@ -1113,6 +1123,7 @@ mod tests {
             assert_eq!(fixture.disk("report.txt"), b"the new version");
             assert!(!fixture.exists("report.tmp"));
         }
+        assert!(fixture.writer.incomplete().is_empty());
         fixture.finish();
     }
 

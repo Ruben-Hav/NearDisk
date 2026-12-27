@@ -421,7 +421,13 @@ impl Fetcher {
         self.quiet.iter().any(|quiet| quiet.load(Relaxed) == file)
     }
 
-    /// How long ago a program read something.
+    /// A program is using the drive, so anything that isn't urgent should wait.
+    pub fn used(&self) {
+        self.engine.used();
+        self.last_read.store(now(), Relaxed);
+    }
+
+    /// How long ago a program used the drive.
     pub fn unused_for(&self) -> Duration {
         let time = now() - self.last_read.load(Relaxed);
         Duration::from_millis(time.max(0) as u64)
@@ -435,8 +441,7 @@ impl Fetcher {
     /// Reads part of a file. Returns 0 at the end.
     pub fn read(&self, reader: &Reader, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         if !self.is_quiet(reader.entry.id) {
-            self.engine.used();
-            self.last_read.store(now(), Relaxed);
+            self.used();
         }
         let mut result = Err(Failure::Changed);
         for _ in 0..4 {

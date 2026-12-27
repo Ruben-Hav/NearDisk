@@ -32,6 +32,8 @@ pub struct Status {
     pub bytes: u64,
     /// Bytes of file contents kept on this PC.
     pub cached: u64,
+    /// Files that the NAS didn't get all of, because of a lost connection for example.
+    pub incomplete: Vec<String>,
     /// Files that still need a thumbnail.
     pub thumbnails: u64,
     pub total_space: u64,

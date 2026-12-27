@@ -251,6 +251,15 @@ impl App {
                 ui.label("This takes a few seconds.");
             }
         }
+        if let Some(file) = status.incomplete.first() {
+            let letter = status.letter.unwrap_or('?');
+            let more = match status.incomplete.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let text = format!("Not saved completely: {letter}:\\{file}{more}. Save it again.");
+            ui.label(RichText::new(text).color(BAD));
+        }
     }
 
     fn settings(&mut self, ui: &mut Ui) {
