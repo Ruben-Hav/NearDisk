@@ -42,7 +42,35 @@ public static class Thumbnails {
 }
 '@
 
+# The icon next to the clock, and the panel that a click opens.
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Tray {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string type, string name);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr a, IntPtr b);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int kind, byte[] info, int size, out int needed);
+    static IntPtr Window { get { return FindWindowW("NearDiskTray", null); } }
+    public static bool Exists { get { return Window != IntPtr.Zero; } }
+    public static bool Open { get { return IsWindowVisible(Window); } }
+    public static void Click() { PostMessageW(Window, 0x8001, IntPtr.Zero, (IntPtr)0x400); }
+    public static void ClickGear() {
+        long dpi = GetDpiForWindow(Window);
+        PostMessageW(Window, 0x202, IntPtr.Zero, (IntPtr)(414 * dpi / 96 | (22 * dpi / 96) << 16));
+    }
+    // 0x2000 is a normal program, 0x3000 one with administrator rights.
+    public static int Level(IntPtr process) {
+        IntPtr token; int needed; var info = new byte[64];
+        if (!OpenProcessToken(process, 8, out token) || !GetTokenInformation(token, 25, info, 64, out needed)) return 0;
+        return BitConverter.ToInt32(info, needed - 4);
+    }
+}
+'@
+
 $data = "$env:LOCALAPPDATA\NearDisk"
+function Incomplete { @((Get-Content "$data\status.json" | ConvertFrom-Json).incomplete) }
 $source = New-Item -ItemType Directory "$env:RUNNER_TEMP\share"
 foreach ($i in 1..40) {
     $folder = New-Item -ItemType Directory "$source\Folder $($i % 7)\Sub $i"
@@ -67,6 +95,11 @@ Check 'it looks like a local NTFS drive' {
     $drive = [IO.DriveInfo]'N'
     $drive.DriveType -eq 'Fixed' -and $drive.DriveFormat -eq 'NTFS' -and $drive.VolumeLabel -eq 'Test'
 }
+Check 'there is an icon for it' { [Tray]::Exists }
+Check 'a click shows the panel' { if (-not [Tray]::Open) { [Tray]::Click(); Start-Sleep 1 }; [Tray]::Open }
+[Tray]::ClickGear()
+Check 'and the gear the settings, without administrator rights' { [Tray]::Level((Get-Process neardisk-settings).Handle) -eq 0x2000 }
+Stop-Process -Name neardisk-settings
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
 Check 'files are kept on this PC' { (Get-Content "$data\status.json" | ConvertFrom-Json).cached -gt 20MB }
@@ -89,12 +122,20 @@ Remove-Item "$source\Folder 2" -Recurse
 Check 'a removed folder disappears' { -not (Test-Path 'N:\Folder 2') }
 $tree = Tree N:\
 Check 'everything was read' { $tree -eq (Tree "$source") }
+$broken = [IO.FileStream]::new('N:\broken.bin', 'Create', 'Write', 'None', 1)
+$broken.Write($bytes, 0, 10)
 Stop-Service LanmanServer -Force
+try { $broken.Write($bytes, 0, $bytes.Length) } catch { Write-Output "writing: $_" }
+try { $broken.Close() } catch { Write-Output "closing: $_" }
+Check 'a file that was not saved completely is reported' {
+    (Incomplete) -contains 'broken.bin' -and (Select-String 'get everything of broken.bin' "$data\neardisk.log")
+}
 Check 'a kept file gives an error without the server' {
     try { [IO.File]::ReadAllBytes($copy) | Out-Null; $false } catch [IO.IOException] { $true }
 }
 Check 'folders still show without the server' { (Get-ChildItem N:\).Count -eq (Get-ChildItem "$source").Count }
 Start-Service LanmanServer
+Check 'and not any more after deleting it' { Remove-Item N:\broken.bin -ErrorAction SilentlyContinue; (Incomplete).Count -eq 0 } 90
 Check 'kept files open again with the server' { (Tree N:\) -eq $tree } 90
 Set-Content "$source\back.txt" 'back'
 Check 'it goes on when the server is back' { (Get-Content N:\back.txt) -eq 'back' } 90

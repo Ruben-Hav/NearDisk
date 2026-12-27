@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+- An icon next to the clock shows whether everything is on the NAS, still being saved, or whether the NAS can't be reached. A click shows the details.
+- Windows shows a notification if a file wasn't saved completely.
+- Files give an error when the NAS can't be reached, instead of a copy that may be old.
+- A folder is checked for as long as it is open. Before, that only happened when you opened it.
+- Saving many small files is faster, because the NAS is asked less.
+- A program that empties a file without the right to write to it no longer keeps others out.
+
 ## 0.4.0 (unreleased)
 
 - You can save, rename and delete on the drive. A program hears that a file is saved once the NAS has it.

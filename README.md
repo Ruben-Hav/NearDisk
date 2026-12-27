@@ -7,6 +7,7 @@ Use a network share as a fast, normal-looking local drive on Windows.
 Windows asks your NAS about every folder and file, one at a time. NearDisk keeps its own index of the share, so folders open right away. It gets files in parallel, keeps the ones you used recently on your PC, and Windows treats the drive as local. What you save goes straight to the NAS.
 
 <img src="assets/screenshot.png" width="360" alt="The NearDisk window">
+<img src="assets/panel.png" width="440" alt="The panel of the icon next to the clock">
 
 > **Early version:** keep a backup of files you can't lose.
 
@@ -21,23 +22,18 @@ The first index is built in the background. You can use the drive in the meantim
 
 ## Good to know
 
-- A program hears that a file is saved once the NAS has it. If the connection breaks right then, the NearDisk window shows which file is incomplete.
+- The icon next to the clock shows whether everything is on the NAS, still being saved, or whether the NAS can't be reached. Windows can hide it behind the **^**; drag it out to always see it.
+- A program hears that a file is saved once the NAS has it. If the connection breaks right then, you get a notification with the name of the file.
+- When the NAS can't be reached, you still see your folders, but files give an error instead of a copy that may be old.
 - A file that a program is editing is locked on the NAS too. Locks on only part of a file, which some databases use, only work between programs on your PC.
 - Permissions can't be changed through the drive.
-- Changes made elsewhere show up within seconds if the NAS reports them. Otherwise a folder is checked when you open it. If you also use the share through another drive letter on the same PC, an edit there can take up to 30 seconds.
-- Recently used files take up to 20 GB on your PC. You can change that or turn it off. They also open when the NAS is off.
+- Changes made elsewhere show up within seconds if the NAS reports them. Otherwise a folder is checked when you open it, and for as long as it stays open. If you also use the share through another drive letter on the same PC, an edit there can take up to 30 seconds.
+- Recently used files take up to 20 GB on your PC. You can change that or turn it off.
 - Before using such a copy, NearDisk asks the NAS if the file is still the same. An edit that keeps both size and date can be missed.
 - **Prepare thumbnails in the background** has Windows make them all once, while you don't use the drive. That reads every photo and video, so it can take hours on a large share.
 - Only you, administrators and Windows itself can open the drive.
 - Settings are in `%LOCALAPPDATA%\NearDisk`, the index and copies in `NearDiskCache` below that. Let your backup program skip `NearDiskCache`. Passwords stay in Windows Credential Manager.
 - NearDisk sends nothing to anyone but your NAS.
-
-## Planned
-
-- [x] Index and read-only drive
-- [x] Cache and parallel reading
-- [x] Safe writing
-- [ ] Faster uploads of many small files
 
 ## License
 
