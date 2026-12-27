@@ -120,9 +120,9 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 Get-ChildItem N:\ -Force | Out-Host
 Get-ChildItem "$source\`$RECYCLE.BIN" -Recurse -Force -ErrorAction SilentlyContinue | Out-Host
 $bin = (New-Object -ComObject Shell.Application).NameSpace(10)
-$deleted = { @($bin.Items() | Where-Object { $_.ExtendedProperty('System.Recycle.DeletedFrom') -like 'N:\*' }) }
-Check 'a deleted file goes to the Recycle Bin' { -not (Test-Path N:\renamed.txt) -and (& $deleted).Count -eq 1 } 5
-(& $deleted)[0].InvokeVerb('undelete')
+$deleted = { $bin.Items() | Where-Object { $_.ExtendedProperty('System.Recycle.DeletedFrom') -like 'N:\*' } }
+Check 'a deleted file goes to the Recycle Bin' { -not (Test-Path N:\renamed.txt) -and @(& $deleted).Count -eq 1 } 5
+@(& $deleted)[0].InvokeVerb('undelete')
 Check 'and can be put back' { (Get-Content "$source\renamed.txt") -eq 'saved' }
 Check "Windows' own bookkeeping stays off the share" { -not (Get-ChildItem $source -Force -Filter 'System Volume*') }
 
