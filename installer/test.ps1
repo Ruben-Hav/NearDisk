@@ -94,7 +94,29 @@ Check 'kept files open without the server' { (Tree N:\) -eq $tree }
 Start-Service LanmanServer
 Set-Content "$source\back.txt" 'back'
 Check 'it goes on when the server is back' { (Get-Content N:\back.txt) -eq 'back' } 90
-Check 'writing is refused' { try { [IO.File]::WriteAllText('N:\x.txt', 'x'); $false } catch { $true } }
+
+Check 'a file can be saved' { [IO.File]::WriteAllText('N:\note.txt', 'saved'); (Get-Content "$source\note.txt") -eq 'saved' } 1
+Check 'a file can be renamed' { Rename-Item N:\note.txt renamed.txt; (Test-Path "$source\renamed.txt") -and -not (Test-Path "$source\note.txt") } 1
+$folder = Get-Item "$source\Folder 3"
+Check 'a folder can be copied' { Copy-Item "$env:RUNNER_TEMP\share\Folder 3" N:\Copy -Recurse; (Tree "$source\Copy") -eq (Tree $folder.FullName) } 1
+Check 'a folder can be moved' { Move-Item N:\Copy 'N:\Folder 4\Moved'; (Tree "$source\Folder 4\Moved") -eq (Tree $folder.FullName) } 1
+Check 'a folder can be deleted' { Remove-Item 'N:\Folder 4\Moved' -Recurse; -not (Test-Path "$source\Folder 4\Moved") } 1
+$open = [IO.File]::Open('N:\renamed.txt', 'Open', 'ReadWrite', 'Read')
+Check 'a file that is being edited is locked on the server' { try { [IO.File]::OpenWrite('\\localhost\neardisk-test\renamed.txt').Close(); $false } catch { $true } } 1
+$open.Close()
+Check 'and not any more after closing' { [IO.File]::OpenWrite('\\localhost\neardisk-test\renamed.txt').Close(); $true } 3
+Check 'administrators and the server see the same' { (Tree N:\) -eq (Tree "$source") }
+
+Add-Type -AssemblyName Microsoft.VisualBasic
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('N:\renamed.txt', 'OnlyErrorDialogs', 'SendToRecycleBin')
+Get-ChildItem N:\ -Force | Out-Host
+Get-ChildItem "$source\`$RECYCLE.BIN" -Recurse -Force -ErrorAction SilentlyContinue | Out-Host
+$bin = (New-Object -ComObject Shell.Application).NameSpace(10)
+$deleted = { @($bin.Items() | Where-Object { $_.ExtendedProperty('System.Recycle.DeletedFrom') -like 'N:\*' }) }
+Check 'a deleted file goes to the Recycle Bin' { -not (Test-Path N:\renamed.txt) -and (& $deleted).Count -eq 1 } 5
+(& $deleted)[0].InvokeVerb('undelete')
+Check 'and can be put back' { (Get-Content "$source\renamed.txt") -eq 'saved' }
+Check "Windows' own bookkeeping stays off the share" { -not (Get-ChildItem $source -Force -Filter 'System Volume*') }
 
 Get-Content "$data\neardisk.log"
 $uninstall = Start-Process "$env:ProgramFiles\NearDisk\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait -PassThru
