@@ -60,6 +60,15 @@ public static class Tray {
         long dpi = GetDpiForWindow(Window);
         PostMessageW(Window, 0x202, IntPtr.Zero, (IntPtr)(414 * dpi / 96 | (22 * dpi / 96) << 16));
     }
+    [StructLayout(LayoutKind.Sequential)] struct Data { public IntPtr Kind; public int Size; public IntPtr Text; }
+    [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr sender, ref Data data);
+    // What a program does that shares the icon.
+    public static int SendCard(string card) {
+        var text = System.Text.Encoding.UTF8.GetBytes(card);
+        var data = new Data { Kind = (IntPtr)0x4e440001, Size = text.Length, Text = Marshal.AllocHGlobal(text.Length) };
+        Marshal.Copy(text, 0, data.Text, text.Length);
+        return (int)SendMessageW(Window, 0x4a, IntPtr.Zero, ref data);
+    }
     // 0x2000 is a normal program, 0x3000 one with administrator rights.
     public static int Level(IntPtr process) {
         IntPtr token; int needed; var info = new byte[64];
@@ -100,6 +109,7 @@ Check 'a click shows the panel' { if (-not [Tray]::Open) { [Tray]::Click(); Star
 [Tray]::ClickGear()
 Check 'and the gear the settings, without administrator rights' { [Tray]::Level((Get-Process neardisk-settings).Handle) -eq 0x2000 }
 Stop-Process -Name neardisk-settings
+Check 'another program can share the icon' { [Tray]::SendCard('{"title":"Backup","state":"Fine"}') -eq 1 -and [Tray]::SendCard('?') -eq 0 }
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
 Check 'files are kept on this PC' { (Get-Content "$data\status.json" | ConvertFrom-Json).cached -gt 20MB }

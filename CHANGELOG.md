@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+- Another program can show its status in the same icon and panel. The backup program SteadySync does that from version 2.5.0, so that there is one icon for both.
+
 ## 0.5.0 (unreleased)
 
 - An icon next to the clock shows whether everything is on the NAS, still being saved, or whether the NAS can't be reached. A click shows the details.

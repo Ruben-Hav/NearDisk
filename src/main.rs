@@ -176,6 +176,7 @@ impl Running {
             share: self.config.share.clone(),
             saving,
             left,
+            card: None,
         }
     }
 

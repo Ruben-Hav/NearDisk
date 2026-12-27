@@ -1,11 +1,16 @@
 //! The icon next to the clock, which shows whether the NAS has everything. A click opens a small
 //! panel with the details.
+//!
+//! Another program can share the icon, so that there don't have to be two. SteadySync, a backup
+//! program, does that: it sends its status as a card for the panel, and hides its own icon for as
+//! long as the answer is that the card is shown.
 
 use crate::{
     status::{State, Status, grouped, size},
     win::{self, wide},
 };
 use anyhow::{Result, anyhow, ensure};
+use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -19,6 +24,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::{
+        DataExchange::COPYDATASTRUCT,
         LibraryLoader::GetModuleHandleW,
         Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     },
@@ -46,6 +52,12 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const DROPPED: Duration = Duration::from_secs(1);
 const TELL_AGAIN: Duration = Duration::from_secs(60);
 
+/// What marks a message with a card, and how long it can be.
+const SENT_CARD: usize = 0x4e44_0001;
+const LONGEST_CARD: u32 = 16 * 1024;
+/// A new card comes every two seconds. After this long without one, the program is gone.
+const SILENT: Duration = Duration::from_secs(10);
+
 /// Colors as Windows wants them: blue, green, red.
 const BACKGROUND: u32 = 0x202020;
 const TITLE: u32 = 0x2b2b2b;
@@ -67,6 +79,56 @@ const CARD_HEIGHT: i32 = 112;
 const LINE: i32 = 22;
 /// How many files of a kind to name.
 const NAMES: usize = 4;
+/// How many rows of another program's card to show.
+const ROWS: usize = 6;
+
+/// What another program wants to show here.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Card {
+    title: String,
+    state: String,
+    tip: String,
+    rows: Vec<Row>,
+    /// Nothing was heard of it for a while.
+    #[serde(skip)]
+    gone: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct Row {
+    left: String,
+    right: String,
+    warning: bool,
+}
+
+impl Card {
+    fn read(text: &[u8]) -> Option<Self> {
+        let mut card: Self = serde_json::from_slice(text).ok()?;
+        card.rows.truncate(ROWS);
+        (!card.title.is_empty()).then_some(card)
+    }
+
+    fn gone(self) -> Self {
+        let row = Row {
+            left: format!("{} has stopped or doesn't respond", self.title),
+            warning: true,
+            ..Row::default()
+        };
+        Self {
+            state: "Not running".into(),
+            tip: format!("{} is not running", self.title),
+            rows: vec![row],
+            gone: true,
+            ..self
+        }
+    }
+
+    fn height(&self) -> i32 {
+        34 + self.rows.len() as i32 * LINE + 8
+    }
+}
 
 /// Everything there is to show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,6 +139,8 @@ pub struct View {
     /// Files that are on their way to the NAS, and how much of them is left.
     pub saving: Vec<String>,
     pub left: u64,
+    /// Of the program that shares the icon.
+    pub card: Option<Card>,
 }
 
 impl View {
@@ -143,6 +207,9 @@ impl View {
             let count = files(self.status.incomplete.len());
             tip += &format!(" · {count} not saved completely");
         }
+        if let Some(card) = &self.card {
+            tip = format!("{tip}\n{}", card.tip);
+        }
         tip
     }
 
@@ -161,10 +228,16 @@ impl View {
         lines
     }
 
-    fn height(&self) -> i32 {
+    /// Where the other program's card starts.
+    fn below(&self) -> i32 {
         let lines = self.lines().len() as i32;
         let below = if lines > 0 { lines * LINE + 8 } else { 0 };
         CARD_TOP + CARD_HEIGHT + 12 + below
+    }
+
+    fn height(&self) -> i32 {
+        let card = self.card.as_ref().map_or(0, |card| card.height() + 12);
+        self.below() + card
     }
 }
 
@@ -252,6 +325,7 @@ impl Drop for Tray {
 enum Spot {
     Settings,
     Drive,
+    Card,
 }
 
 /// The icon and its panel. Windows can call back into this while it is busy, so nothing in here
@@ -267,6 +341,11 @@ struct Panel {
     added: Cell<bool>,
     /// The number of the message that says that there is a new taskbar.
     taskbar: u32,
+    /// The number of the message that asks the other program to open its own panel.
+    open_card: u32,
+    /// The window of the other program, and when it last sent a card.
+    sender: Cell<Option<(HWND, Instant)>>,
+    card: RefCell<Option<Card>>,
     /// The files that were not saved completely and that the user may not know about yet.
     untold: RefCell<Vec<String>>,
     /// When Windows last got a notification about them.
@@ -286,6 +365,9 @@ impl Panel {
             drawn: Cell::new((Glyph::Fine, false)),
             added: Cell::new(false),
             taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+            open_card: unsafe { RegisterWindowMessageW(wide("NearDisk.OpenCard").as_ptr()) },
+            sender: Cell::new(None),
+            card: RefCell::default(),
             untold: RefCell::default(),
             told: Cell::new(None),
             fonts: RefCell::default(),
@@ -356,10 +438,11 @@ impl Panel {
 
     /// Shows what is new.
     fn update(&self) {
-        let (view, lost) = {
+        let (mut view, lost) = {
             let mut shared = self.shared.lock().unwrap();
             (shared.view.clone(), std::mem::take(&mut shared.lost))
         };
+        view.card = self.card.borrow().clone();
         let changed = *self.view.borrow() != view;
         let taller = self.view.borrow().height() != view.height();
         self.view.replace(view);
@@ -375,6 +458,52 @@ impl Panel {
         if !lost.is_empty() {
             self.untold.borrow_mut().extend(lost);
             self.notify();
+        }
+    }
+
+    /// Another program sent something. Returns whether it is shown now.
+    fn receive(&self, sender: HWND, data: &COPYDATASTRUCT) -> bool {
+        if data.dwData != SENT_CARD || data.lpData.is_null() || data.cbData > LONGEST_CARD {
+            return false;
+        }
+        // SAFETY: Windows copied this many bytes to here, for as long as the message takes.
+        let text = unsafe { std::slice::from_raw_parts(data.lpData.cast(), data.cbData as usize) };
+        let card = Card::read(text).filter(|_| self.added.get());
+        let shown = card.is_some();
+        self.sender
+            .set(card.as_ref().map(|_| (sender, Instant::now())));
+        self.card.replace(card);
+        self.update();
+        shown
+    }
+
+    /// Says so when the other program is gone.
+    fn check_sender(&self) {
+        if self
+            .sender
+            .get()
+            .is_some_and(|(_, at)| at.elapsed() > SILENT)
+        {
+            self.sender.set(None);
+            let gone = self.card.take().map(Card::gone);
+            self.card.replace(gone);
+            self.update();
+        }
+    }
+
+    /// Has the other program open its own panel, in the place of this one.
+    fn open_card(&self) {
+        let Some((window, _)) = self.sender.get() else {
+            return;
+        };
+        let mut area = RECT::default();
+        let mut process = 0;
+        unsafe {
+            GetWindowRect(self.window, &mut area);
+            GetWindowThreadProcessId(window, &mut process);
+            AllowSetForegroundWindow(process);
+            let corner = (area.bottom as u32) << 16 | area.right as u32 & 0xffff;
+            PostMessageW(window, self.open_card, 0, corner as i32 as LPARAM);
         }
     }
 
@@ -569,7 +698,12 @@ impl Panel {
         if inside(&scale.gear()) {
             return Some(Spot::Settings);
         }
-        let drive = self.view.borrow().status.state != State::Error;
+        let view = self.view.borrow();
+        if scale.other_card(&view).is_some_and(|card| inside(&card)) {
+            let gone = view.card.as_ref().is_none_or(|card| card.gone);
+            return (!gone).then_some(Spot::Card);
+        }
+        let drive = view.status.state != State::Error;
         (drive && inside(&scale.card())).then_some(Spot::Drive)
     }
 
@@ -592,6 +726,10 @@ impl Panel {
     }
 
     fn click(&self, spot: Spot) {
+        if spot == Spot::Card {
+            // Only the program in front can give that away, so before this one is hidden.
+            self.open_card();
+        }
         self.hide();
         let (program, argument) = match spot {
             Spot::Settings => {
@@ -606,6 +744,7 @@ impl Panel {
                 let explorer = std::path::Path::new(&windows).join("explorer.exe");
                 (explorer, self.view.borrow().path(""))
             }
+            Spot::Card => return,
         };
         // That can take a moment.
         thread::spawn(move || win::open_limited(&program, &argument));
@@ -665,6 +804,7 @@ unsafe extern "system" fn procedure(
         UPDATE => panel.update(),
         WM_TIMER if wparam == REFRESH => {
             panel.notify_again();
+            panel.check_sender();
             // Only needed for a new taskbar, or one with another color.
             if !panel.added.get() || panel.drawn.get().1 != light_taskbar() {
                 panel.update_icon();
@@ -675,6 +815,11 @@ unsafe extern "system" fn procedure(
                 panel.draw_icon(Glyph::Moving((step + 1) % STEPS), light);
             }
         }
+        // SAFETY: Windows made this for the message.
+        WM_COPYDATA => match unsafe { (lparam as *const COPYDATASTRUCT).as_ref() } {
+            Some(data) => return panel.receive(wparam as HWND, data).into(),
+            None => return 0,
+        },
         WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => panel.hide(),
         WM_KEYDOWN if wparam == usize::from(VK_ESCAPE) => panel.hide(),
         WM_CLOSE => panel.hide(),
@@ -766,6 +911,12 @@ impl Scale {
 
     fn card(self) -> RECT {
         self.rect(14, CARD_TOP, WIDTH - 14, CARD_TOP + CARD_HEIGHT)
+    }
+
+    /// Of the program that shares the icon.
+    fn other_card(self, view: &View) -> Option<RECT> {
+        let (top, height) = (view.below(), view.card.as_ref()?.height());
+        Some(self.rect(14, top, WIDTH - 14, top + height))
     }
 }
 
@@ -883,41 +1034,12 @@ impl Canvas {
         };
         self.text("\u{E713}", scale.gear(), fonts.symbols, gear, DT_CENTER);
 
-        let card = scale.card();
-        let border = if over == Some(Spot::Drive) {
-            0x5c5c5c
-        } else {
-            BORDER
-        };
-        self.round(card, 12, border);
-        let line = scale.of(1);
-        let inside = RECT {
-            left: card.left + line,
-            top: card.top + line,
-            right: card.right - line,
-            bottom: card.bottom - line,
-        };
-        self.round(inside, 11, CARD);
         let (short, sentence) = view.state();
         let warns = matches!(short, "Problem" | "Unreachable" | "Not saved");
-        let (back, front) = if warns { WARN } else { GOOD };
+        self.frame(scale.card(), over == Some(Spot::Drive));
+        self.heading(CARD_TOP, &view.name(), short, warns, fonts);
         let row =
             |top: i32, bottom: i32| scale.rect(26, CARD_TOP + top, WIDTH - 26, CARD_TOP + bottom);
-        let mut pill = row(8, 31);
-        pill.left = pill.right - self.width(short, fonts.strong) - scale.of(20);
-        self.round(pill, 10, back);
-        self.text(short, pill, fonts.strong, front, DT_CENTER);
-        let name = RECT {
-            right: pill.left - scale.of(8),
-            ..row(8, 31)
-        };
-        self.text(
-            &view.name(),
-            name,
-            fonts.strong,
-            BRIGHT,
-            DT_LEFT | DT_END_ELLIPSIS,
-        );
         let how = DT_LEFT | DT_PATH_ELLIPSIS;
         self.text(&view.share, row(34, 54), fonts.body, SOFT, how);
         if status.total_space > 0 {
@@ -939,6 +1061,48 @@ impl Canvas {
             let color = if *warning { WARN.1 } else { SOFT };
             self.text(text, rect, fonts.body, color, DT_LEFT | DT_PATH_ELLIPSIS);
         }
+        if let (Some(card), Some(area)) = (&view.card, scale.other_card(view)) {
+            self.frame(area, over == Some(Spot::Card));
+            self.heading(view.below(), &card.title, &card.state, card.gone, fonts);
+            for (i, row) in card.rows.iter().enumerate() {
+                let top = view.below() + 34 + i as i32 * LINE;
+                let mut rect = scale.rect(26, top, WIDTH - 26, top + LINE);
+                let color = if row.warning { WARN.1 } else { NORMAL };
+                let how = DT_RIGHT | DT_END_ELLIPSIS;
+                self.text(&row.right, rect, fonts.body, color, how);
+                if !row.right.is_empty() {
+                    rect.right -= self.width(&row.right, fonts.body) + scale.of(8);
+                }
+                let how = DT_LEFT | DT_END_ELLIPSIS;
+                self.text(&row.left, rect, fonts.body, color, how);
+            }
+        }
+    }
+
+    /// The outline of a card, brighter while the mouse is on it.
+    fn frame(&self, card: RECT, over: bool) {
+        self.round(card, 12, if over { 0x5c5c5c } else { BORDER });
+        let line = self.scale.of(1);
+        let inside = RECT {
+            left: card.left + line,
+            top: card.top + line,
+            right: card.right - line,
+            bottom: card.bottom - line,
+        };
+        self.round(inside, 11, CARD);
+    }
+
+    /// The first row of a card: a name, and its state on the right.
+    fn heading(&self, top: i32, name: &str, state: &str, warns: bool, fonts: &Fonts) {
+        let row = self.scale.rect(26, top + 8, WIDTH - 26, top + 31);
+        let (back, front) = if warns { WARN } else { GOOD };
+        let left = row.right - self.width(state, fonts.strong) - self.scale.of(20);
+        let pill = RECT { left, ..row };
+        self.round(pill, 10, back);
+        self.text(state, pill, fonts.strong, front, DT_CENTER);
+        let right = left - self.scale.of(8);
+        let how = DT_LEFT | DT_END_ELLIPSIS;
+        self.text(name, RECT { right, ..row }, fonts.strong, BRIGHT, how);
     }
 }
 
@@ -1103,6 +1267,12 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
 
+    const CARD_TEXT: &str = r#"{"title":"SteadySync","state":"Syncing",
+        "tip":"SteadySync · 1,234 queued","rows":[
+        {"left":"C: 1,234 queued","right":"Syncing · 3 failed","warning":true},
+        {"left":"D: 0 queued","right":"Up to date","warning":false},
+        {"left":"2.40 MiB/s","right":"","warning":false}]}"#;
+
     fn view(state: State) -> View {
         View {
             status: Status {
@@ -1128,6 +1298,10 @@ mod tests {
         lost.status.incomplete = (0..6).map(|i| format!(r"Photos\img{i}.jpg")).collect();
         let mut both = saving.clone();
         both.status.incomplete = vec![format!(r"Photos\{}\one.jpg", "long name ".repeat(12))];
+        let mut backup = saving.clone();
+        backup.card = Card::read(CARD_TEXT.as_bytes());
+        let mut stopped = view(State::Ready);
+        stopped.card = backup.card.clone().map(Card::gone);
         vec![
             ("fine", view(State::Ready)),
             ("connecting", view(State::Connecting)),
@@ -1135,6 +1309,8 @@ mod tests {
             ("unreachable", view(State::Offline)),
             ("lost", lost),
             ("both", both),
+            ("backup", backup),
+            ("stopped", stopped),
         ]
     }
 
@@ -1162,6 +1338,9 @@ mod tests {
             ("Unreachable", Glyph::Unreachable),
             ("Not saved", Glyph::Problem),
             ("Saving", Glyph::Problem),
+            // The other program's state is not that of the drive.
+            ("Saving", Glyph::Moving(0)),
+            ("Up to date", Glyph::Fine),
         ];
         let views = views();
         for ((_, view), (short, glyph)) in views.iter().zip(expected) {
@@ -1173,6 +1352,36 @@ mod tests {
         assert_eq!(views[4].1.lines().len(), 5);
         assert!(views[5].1.tip().contains("1 file not saved completely"));
         assert!(!view(State::Off).visible());
+    }
+
+    #[test]
+    fn takes_the_card_of_another_program() {
+        let card = Card::read(CARD_TEXT.as_bytes()).unwrap();
+        assert_eq!((&*card.title, &*card.state), ("SteadySync", "Syncing"));
+        assert_eq!((card.rows.len(), card.gone), (3, false));
+        // Fields that are missing or unknown don't matter, but it needs a name.
+        assert!(Card::read(br#"{"title":"x","new":1}"#).is_some());
+        for wrong in [&b""[..], b"{}", b"[1]", b"\xff\xfe", br#"{"title":5}"#] {
+            assert_eq!(Card::read(wrong), None);
+        }
+        let row = r#"{"left":"x"},"#.repeat(50);
+        let long = format!(r#"{{"title":"x","rows":[{}]}}"#, row.trim_end_matches(','));
+        assert_eq!(Card::read(long.as_bytes()).unwrap().rows.len(), ROWS);
+
+        let with = |card| View {
+            card: Some(card),
+            ..view(State::Ready)
+        };
+        let shown = with(card.clone());
+        assert!(
+            shown
+                .tip()
+                .ends_with("on the NAS\nSteadySync · 1,234 queued")
+        );
+        assert_eq!(shown.height(), view(State::Ready).height() + 108 + 12);
+        let gone = with(card.gone());
+        assert_eq!(gone.card.as_ref().unwrap().state, "Not running");
+        assert!(gone.tip().ends_with("SteadySync is not running"));
     }
 
     #[test]
