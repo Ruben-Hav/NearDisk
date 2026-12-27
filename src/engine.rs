@@ -31,6 +31,9 @@ const CHECKERS: usize = 2;
 const MAX_CHECKS: usize = 32;
 /// A folder that is opened again within this time is not checked again (ms).
 const RECHECK_AFTER: i64 = 10_000;
+/// A folder that stays open is checked again and again, but reading it may take at most this part
+/// of the time.
+const FOLLOW_PART: u32 = 20;
 /// Every folder is re-read at least this often (ms).
 const RESCAN_AFTER: i64 = 6 * 3600 * 1000;
 /// Windows may answer from its own SMB cache for 10 seconds, and the NAS can't clear that. After
@@ -87,6 +90,32 @@ struct Own {
     folders: HashMap<i64, (usize, Instant)>,
 }
 
+/// A folder that programs have open, such as one that an Explorer window shows.
+#[derive(Default)]
+struct Followed {
+    users: usize,
+    /// How long reading it took the last time.
+    took: Duration,
+}
+
+/// While this exists, the folder is checked again and again: a NAS does not report every edit.
+pub struct Following {
+    engine: Arc<Engine>,
+    folder: i64,
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        let mut followed = self.engine.followed.lock().unwrap();
+        if let Some(open) = followed.get_mut(&self.folder) {
+            open.users -= 1;
+            if open.users == 0 {
+                followed.remove(&self.folder);
+            }
+        }
+    }
+}
+
 /// While this exists, listings of these folders are not used: they could be from before.
 pub struct Changing<'a> {
     engine: &'a Engine,
@@ -113,6 +142,7 @@ pub struct Engine {
     changed: Condvar,
     notes: Mutex<Vec<Note>>,
     own: Mutex<Own>,
+    followed: Mutex<HashMap<i64, Followed>>,
     /// When programs on this PC last changed a file.
     written: Mutex<HashMap<i64, i64>>,
     online: AtomicBool,
@@ -139,6 +169,7 @@ impl Engine {
             changed: Condvar::new(),
             notes: Mutex::default(),
             own: Mutex::default(),
+            followed: Mutex::default(),
             written: Mutex::default(),
             online: AtomicBool::new(true),
             doubt: AtomicBool::new(false),
@@ -159,6 +190,8 @@ impl Engine {
         threads.push(thread::spawn(move || engine.watch()));
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.monitor()));
+        let engine = self.clone();
+        threads.push(thread::spawn(move || engine.check_followed()));
         threads
     }
 
@@ -248,6 +281,13 @@ impl Engine {
         }
     }
 
+    fn is_changing(&self, folder: i64) -> bool {
+        let own = self.own.lock().unwrap();
+        own.folders
+            .get(&folder)
+            .is_some_and(|(active, _)| *active > 0)
+    }
+
     /// Call this when the index knows the result of writing to a file.
     pub fn wrote(&self, file: i64) {
         let mut written = self.written.lock().unwrap();
@@ -294,6 +334,47 @@ impl Engine {
         if now() - folder.listed > RECHECK_AFTER {
             self.queue_read(folder.id, Duration::ZERO, true, false);
         }
+    }
+
+    /// Call this when a program opens a folder, and keep the result until it closes that.
+    pub fn follow(self: &Arc<Self>, folder: i64) -> Following {
+        let mut followed = self.followed.lock().unwrap();
+        followed.entry(folder).or_default().users += 1;
+        Following {
+            engine: self.clone(),
+            folder,
+        }
+    }
+
+    fn check_followed(&self) {
+        while !self.stop.load(Relaxed) {
+            if self.online() {
+                for folder in self.outdated() {
+                    self.queue_read(folder, Duration::ZERO, true, false);
+                }
+            }
+            self.pause(Duration::from_secs(1));
+        }
+    }
+
+    /// The open folders that it is time to check.
+    fn outdated(&self) -> Vec<i64> {
+        let followed = self.followed.lock().unwrap();
+        let mut folders: Vec<_> = followed.iter().map(|(id, open)| (*id, open.took)).collect();
+        drop(followed);
+        {
+            let queue = self.queue.lock().unwrap();
+            folders.retain(|(id, _)| {
+                let failed = queue.failed.get(id);
+                !queue.busy.contains(id) && failed.is_none_or(|at| at.elapsed() > CONFIRM_AFTER)
+            });
+        }
+        folders.retain(|(id, took)| {
+            let wait = RECHECK_AFTER.max((*took * FOLLOW_PART).as_millis() as i64);
+            let listed = self.entry(*id).map_or(0, |folder| folder.listed);
+            listed != 0 && now() - listed > wait
+        });
+        folders.into_iter().map(|(id, _)| id).collect()
     }
 
     /// The user is busy, so background work should hold back.
@@ -384,6 +465,7 @@ impl Engine {
 
     /// Returns whether new folders were found.
     fn read_now(&self, folder: i64) -> io::Result<bool> {
+        let time = Instant::now();
         self.reachable()?;
         let gone = || io::Error::from_raw_os_error(3);
         let path = self
@@ -392,6 +474,11 @@ impl Engine {
             .map_err(other)?
             .ok_or_else(gone)?;
         let before = self.entry(folder)?;
+        if before.listed != 0 && self.is_changing(folder) {
+            // The answer could not be used, so don't bother the NAS with it.
+            self.queue_read(folder, Duration::from_secs(1), false, true);
+            return Ok(false);
+        }
         let mut tries = 0;
         let changes = loop {
             let (started, clock) = (now(), Instant::now());
@@ -413,7 +500,7 @@ impl Engine {
                 tries += 1;
                 if before.listed != 0 || tries > 20 {
                     // Busy. Look again later.
-                    self.read_soon(folder, Duration::from_secs(1));
+                    self.queue_read(folder, Duration::from_secs(1), false, true);
                     return Ok(false);
                 }
                 // Someone is waiting to see this folder for the first time.
@@ -425,6 +512,9 @@ impl Engine {
                 .apply_listing(folder, items, started)
                 .map_err(other)?;
         };
+        if let Some(open) = self.followed.lock().unwrap().get_mut(&folder) {
+            open.took = time.elapsed();
+        }
         let new_folders = changes
             .iter()
             .any(|c| c.directory && c.action == Action::Added);
@@ -770,6 +860,44 @@ mod tests {
         };
         assert_eq!(next(0), 999);
         assert_eq!(next(CHECKERS), 5);
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_folder_is_checked_for_as_long_as_it_is_open() {
+        let fixture = Fixture::new("open");
+        let engine = &fixture.engine;
+        let folder = engine.find(r"\a\b").unwrap().id;
+        engine.find(r"\a\b\c").unwrap();
+        let old = |ms| {
+            let items = engine.nas.list(r"a\b").unwrap();
+            engine
+                .index
+                .apply_listing(folder, items, now() - ms)
+                .unwrap();
+        };
+        old(RECHECK_AFTER + 1000);
+        assert!(engine.outdated().is_empty());
+        let first = engine.follow(folder);
+        let second = engine.follow(folder);
+        assert_eq!(engine.outdated(), [folder]);
+        drop(first);
+        assert_eq!(engine.outdated(), [folder]);
+        // A folder that takes long to read is checked less often.
+        let slow = Duration::from_secs(5);
+        engine
+            .followed
+            .lock()
+            .unwrap()
+            .get_mut(&folder)
+            .unwrap()
+            .took = slow;
+        assert!(engine.outdated().is_empty());
+        old((slow * FOLLOW_PART).as_millis() as i64 + 1000);
+        assert_eq!(engine.outdated(), [folder]);
+        drop(second);
+        assert!(engine.outdated().is_empty());
+        assert!(engine.followed.lock().unwrap().is_empty());
         fixture.finish();
     }
 

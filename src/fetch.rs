@@ -612,10 +612,11 @@ impl Fetcher {
         let checked = source.checked.load(Relaxed);
         let trusted =
             now() - checked <= self.trust && !self.engine.wrote_since(source.entry.id, checked);
-        if trusted || !self.engine.online() {
-            // Without the NAS, the cache is the best there is.
+        if trusted {
             return Ok(());
         }
+        // An error is better than something that may not be on the NAS any more.
+        self.engine.reachable()?;
         let first = checked == 0;
         if first {
             if let Some(block) = block
@@ -636,13 +637,11 @@ impl Fetcher {
         }
         match self.ask(source) {
             Err(Failure::Os(code)) => {
-                let error = io::Error::from_raw_os_error(code);
-                if is_offline(&error) {
-                    self.engine.report(&error);
-                    return Ok(());
+                let offline = is_offline(&io::Error::from_raw_os_error(code));
+                if !offline {
+                    self.engine.read_soon(source.entry.parent, Duration::ZERO);
                 }
-                self.engine.read_soon(source.entry.parent, Duration::ZERO);
-                if first {
+                if first || offline {
                     return Err(Failure::Os(code));
                 }
                 // Like on a local drive, a program that was already reading a file can finish
@@ -1211,7 +1210,7 @@ mod tests {
         let expected: Vec<_> = (0..sizes.len())
             .map(|i| contents(i as u64, sizes[i]))
             .collect();
-        // First from the share, then from memory and disk, then from disk without the share.
+        // First from the share, then from memory and disk, then from disk.
         for round in 0..3 {
             if round == 2 {
                 fixture.wait_until("everything on disk", || {
@@ -1219,7 +1218,6 @@ mod tests {
                     (0..sizes.len()).all(|i| blocks(i).all(|b| fixture.on_disk(&names[i], b)))
                 });
                 fixture.forget_memory();
-                fixture.engine.set_online(false);
             }
             thread::scope(|scope| {
                 for thread in 0..8 {
@@ -1545,6 +1543,27 @@ mod tests {
         let last = contents(5, 3 * BLOCK + 1);
         fs::write(&path, &last).unwrap();
         assert!(fixture.read("log", 0, 4 * BLOCK) == last);
+        fixture.finish();
+    }
+
+    #[test]
+    fn nothing_kept_is_used_when_the_nas_is_gone() {
+        let fixture = Fixture::new("gone", 100, &[("a", 3 * BLOCK)]);
+        assert!(fixture.read("a", 0, 3 * BLOCK) == contents(0, 3 * BLOCK));
+        fixture.wait_until("everything on disk", || {
+            (0..3).all(|block| fixture.on_disk("a", block))
+        });
+        let open = fixture.open("a");
+        let read = |reader: &Reader| fixture.fetcher.read(reader, &mut vec![0; BLOCK], 0);
+        read(&open).unwrap();
+        fixture.engine.set_online(false);
+        thread::sleep(Duration::from_millis(150));
+        // The same for a program that was already reading it.
+        for reader in [&open, &fixture.open("a")] {
+            assert!(is_offline(&read(reader).unwrap_err()));
+        }
+        fixture.engine.set_online(true);
+        assert_eq!(read(&open).unwrap(), BLOCK);
         fixture.finish();
     }
 

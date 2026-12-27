@@ -232,11 +232,7 @@ impl App {
                 ui.label(format!("{found}. {free} free."));
             }
             State::Offline => {
-                ui.label(if status.cached > 0 {
-                    "You can still browse, and open files kept on this PC."
-                } else {
-                    "You can still browse. Files open again once it's back."
-                });
+                ui.label("You can still see your folders. Files open again once it's back.");
             }
             State::Error => {
                 ui.label(&status.message);

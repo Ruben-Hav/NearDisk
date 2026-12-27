@@ -3,7 +3,7 @@
 
 use crate::{
     config::Config,
-    engine::Engine,
+    engine::{Engine, Following},
     fetch::{Fetcher, Reader},
     index::{Action, DIRECTORY, Entry, REPARSE},
     nas::{Access, SHARE_ALL},
@@ -25,10 +25,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, FILE_EXECUTE,
-        FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES,
-        SYNCHRONIZE,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        INVALID_FILE_ATTRIBUTES, SYNCHRONIZE,
     },
     System::{
         LibraryLoader::LoadLibraryW,
@@ -128,6 +128,8 @@ pub struct Open {
     /// Its own opening on the NAS. A program that asked to write has it from the start, so that
     /// the file is locked there as well.
     held: Mutex<Option<Held>>,
+    /// For a folder, as long as it is open.
+    following: Mutex<Option<Following>>,
 }
 
 fn fail(error: io::Error) -> FspError {
@@ -257,11 +259,14 @@ impl Drive {
         if let Some(held) = held.as_ref().filter(|held| held.allows(FILE_READ_DATA)) {
             reader.lend(held.file.clone());
         }
+        let follow = entry.is_dir() && granted & FILE_LIST_DIRECTORY != 0;
+        let following = follow.then(|| self.engine.follow(entry.id));
         Open {
             entry,
             reader,
             through: options & WRITE_THROUGH != 0,
             held: Mutex::new(held),
+            following: Mutex::new(following),
         }
     }
 
@@ -308,6 +313,7 @@ impl Drive {
 
     fn close_all(&self, open: &Open) {
         open.reader.close();
+        drop(open.following.lock().unwrap().take());
         let held = open.held.lock().unwrap().take();
         if let Some(held) = held {
             self.writer.release(held);
@@ -381,6 +387,10 @@ impl FileSystemContext for Drive {
             rights: rights(granted_access),
             share,
         };
+        if granted_access & (FILE_READ_DATA | FILE_EXECUTE) != 0 && !entry.is_dir() && !maximum {
+            // Reading it would fail as well, but many programs explain this better.
+            self.engine.reachable().map_err(fail)?;
+        }
         let writes = granted_access & WRITE != 0 && !entry.is_dir() && !maximum;
         let held = if writes {
             Some(self.writer.hold(&entry, access).map_err(fail)?)

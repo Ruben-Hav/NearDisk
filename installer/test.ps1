@@ -90,8 +90,12 @@ Check 'a removed folder disappears' { -not (Test-Path 'N:\Folder 2') }
 $tree = Tree N:\
 Check 'everything was read' { $tree -eq (Tree "$source") }
 Stop-Service LanmanServer -Force
-Check 'kept files open without the server' { (Tree N:\) -eq $tree }
+Check 'a kept file gives an error without the server' {
+    try { [IO.File]::ReadAllBytes($copy) | Out-Null; $false } catch [IO.IOException] { $true }
+}
+Check 'folders still show without the server' { (Get-ChildItem N:\).Count -eq (Get-ChildItem "$source").Count }
 Start-Service LanmanServer
+Check 'kept files open again with the server' { (Tree N:\) -eq $tree } 90
 Set-Content "$source\back.txt" 'back'
 Check 'it goes on when the server is back' { (Get-Content N:\back.txt) -eq 'back' } 90
 
