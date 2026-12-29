@@ -3,7 +3,7 @@
 use crate::{
     index::Item,
     names::{answers, is_same, others},
-    signin::is_saved,
+    signin::saved_user,
     win::{Handle, create_event, wide},
 };
 use std::{
@@ -212,6 +212,11 @@ impl Nas {
         self.place.read().unwrap().connection
     }
 
+    /// The name of the server that only NearDisk uses, if there is one.
+    pub fn own_name(&self) -> Option<String> {
+        self.place.read().unwrap().own.clone()
+    }
+
     /// Has [`Self::find_own_connection`] try again, because the user may have signed in.
     pub fn reconsider(&self) {
         let mut place = self.place.write().unwrap();
@@ -232,8 +237,11 @@ impl Nas {
         let names = others(server);
         // Trying a name without a sign-in would only make the NAS refuse it, and some of them lock
         // a PC out after a few times. Without a sign-in for the usual name, it may not be needed.
-        let saved: Vec<_> = names.iter().filter(|name| is_saved(name)).collect();
-        let tries = if saved.is_empty() && !is_saved(server) {
+        let saved: Vec<_> = names
+            .iter()
+            .filter(|name| saved_user(name).is_some())
+            .collect();
+        let tries = if saved.is_empty() && saved_user(server).is_none() {
             names.iter().take(MAX_TRIES).collect()
         } else {
             saved
@@ -343,7 +351,7 @@ impl Nas {
         let Some(server) = &self.server else {
             return self.root.exists();
         };
-        let own = self.place.read().unwrap().own.clone();
+        let own = self.own_name();
         if own.is_some_and(|own| !is_same(&own, server)) {
             // The NAS got another address, and the old one can belong to something else now.
             let mut place = self.place.write().unwrap();

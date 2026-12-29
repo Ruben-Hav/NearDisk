@@ -40,6 +40,8 @@ pub struct Status {
     pub free_space: u64,
     /// Signing in once more would give NearDisk its own connection to the NAS.
     pub needs_sign_in: bool,
+    /// The name of the NAS that only NearDisk uses, if there is one.
+    pub own_name: Option<String>,
     /// Seconds since 1970. An old value means the background app is not running.
     pub updated: u64,
 }

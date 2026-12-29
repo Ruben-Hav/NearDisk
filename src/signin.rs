@@ -12,7 +12,7 @@ use windows_sys::Win32::{
 };
 
 /// The server part of `\\server\share`.
-fn server(share: &str) -> &str {
+pub fn server(share: &str) -> &str {
     share
         .trim_start_matches('\\')
         .split('\\')
@@ -20,17 +20,25 @@ fn server(share: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Whether Windows remembers how to sign in to a server. It never tells the password.
-pub fn is_saved(server: &str) -> bool {
-    let mut found = ptr::null_mut();
+/// The user name that Windows remembers for a server. It never tells the password.
+pub fn saved_user(server: &str) -> Option<String> {
+    let mut found: *mut CREDENTIALW = ptr::null_mut();
     let target = wide(server);
-    // SAFETY: Windows sets `found` to something that has to be freed only if this succeeds.
+    // SAFETY: Windows sets `found` to something that has to be freed only if this succeeds, and
+    // the name in it is missing or ends with a zero.
     unsafe {
-        let saved = CredReadW(target.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0, &mut found) != 0;
-        if saved {
-            CredFree(found.cast());
+        if CredReadW(target.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0, &mut found) == 0 {
+            return None;
         }
-        saved
+        let name = (*found).UserName;
+        let length = (0..).take_while(|&i| !name.is_null() && *name.add(i) != 0);
+        let length = length.count();
+        let user = match length {
+            0 => String::new(),
+            _ => String::from_utf16_lossy(std::slice::from_raw_parts(name, length)),
+        };
+        CredFree(found.cast());
+        Some(user)
     }
 }
 
@@ -109,6 +117,6 @@ mod tests {
     fn finds_the_server_name() {
         assert_eq!(super::server(r"\\nas\share\folder"), "nas");
         assert_eq!(super::server(""), "");
-        assert!(!super::is_saved("no-such-server.invalid"));
+        assert_eq!(super::saved_user("no-such-server.invalid"), None);
     }
 }

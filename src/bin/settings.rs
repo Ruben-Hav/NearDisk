@@ -3,14 +3,14 @@
 
 use eframe::egui::{
     self, Align, Button, Color32, ComboBox, CornerRadius, FontData, FontDefinitions, FontFamily,
-    Layout, Margin, ProgressBar, RichText, TextEdit, Theme, Ui, Vec2,
+    Label, Layout, Margin, ProgressBar, RichText, TextEdit, Theme, Ui, Vec2,
 };
 use neardisk::{
     VERSION,
     config::Config,
     instance_name,
     nas::{Nas, explain},
-    signin::sign_in,
+    signin::{saved_user, server, sign_in},
     status::{State, Status, grouped, size},
     win,
 };
@@ -69,9 +69,12 @@ struct Problem {
 struct App {
     form: Config,
     saved: Option<Config>,
+    /// Whether the fields for signing in are open.
     sign_in: bool,
     user: String,
     password: String,
+    /// The user name that Windows remembers for this NAS.
+    signed_in: Option<String>,
     status: Status,
     running: bool,
     problem: Option<String>,
@@ -96,6 +99,7 @@ impl App {
             sign_in: false,
             user: String::new(),
             password: String::new(),
+            signed_in: None,
             status: Status::default(),
             running: false,
             problem: None,
@@ -111,17 +115,25 @@ impl App {
             if let Some(status) = Status::load() {
                 self.status = status;
             }
+            let own_name = self.status.own_name.iter().map(String::as_str);
+            let is_saved = self.saved.as_ref().map(|c| &c.share) == Some(&self.form.share);
+            self.signed_in = own_name
+                .filter(|_| is_saved)
+                .chain([server(&self.form.share)])
+                .filter_map(saved_user)
+                .find(|user| !user.is_empty());
         }
         if let Some(outcome) = self.connecting.as_ref().and_then(|c| c.try_recv().ok()) {
             self.connecting = None;
             match outcome {
                 Ok(config) => {
-                    self.sign_in = false;
-                    self.password.clear();
+                    self.close_sign_in();
                     self.apply(config);
                 }
                 Err(problem) => {
-                    self.sign_in |= problem.sign_in;
+                    if problem.sign_in && !self.sign_in {
+                        self.open_sign_in();
+                    }
                     self.problem = Some(problem.text);
                 }
             }
@@ -148,6 +160,18 @@ impl App {
             let _ = send.send(try_connect(config, &user, &password));
             ctx.request_repaint();
         });
+    }
+
+    fn open_sign_in(&mut self) {
+        self.sign_in = true;
+        self.user = self.signed_in.clone().unwrap_or_default();
+    }
+
+    fn close_sign_in(&mut self) {
+        self.sign_in = false;
+        self.password.clear();
+        // Show right away who is signed in now.
+        self.next_poll = Instant::now();
     }
 
     /// Saves the settings and makes sure the background app picks them up.
@@ -332,32 +356,64 @@ impl App {
                 .weak(),
         );
         ui.add_space(8.0);
-        if self.running && self.status.needs_sign_in && !self.sign_in {
+        self.account(ui);
+    }
+
+    /// Who is signed in, or the fields for it.
+    fn account(&mut self, ui: &mut Ui) {
+        if self.sign_in {
+            ui.columns(2, |columns| {
+                text(&mut columns[0], &mut self.user, "User name", false);
+                text(&mut columns[1], &mut self.password, "Password", true);
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Windows keeps the password in Credential Manager.")
+                        .small()
+                        .weak(),
+                );
+                let cancel = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled(self.connecting.is_none(), Button::new("Cancel").small())
+                });
+                if cancel.inner.clicked() {
+                    self.problem = None;
+                    self.close_sign_in();
+                }
+            });
+            return;
+        }
+        let needs_sign_in = self.running && self.status.needs_sign_in;
+        if needs_sign_in {
             ui.label(
                 "The drive can be slow while other programs copy to your NAS. \
                  Sign in once to give it its own connection.",
             );
             ui.add_space(2.0);
         }
-        ui.checkbox(&mut self.sign_in, "Sign in with a user name and password");
-        if self.sign_in {
-            ui.add_space(4.0);
-            ui.columns(2, |columns| {
-                text(&mut columns[0], &mut self.user, "User name", false);
-                text(&mut columns[1], &mut self.password, "Password", true);
-            });
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Windows keeps the password in Credential Manager.")
-                    .small()
-                    .weak(),
-            );
+        let user = self.signed_in.as_ref().filter(|_| !needs_sign_in);
+        let clicked = ui.horizontal(|ui| match user {
+            Some(user) => {
+                let change = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let change = ui.add(Button::new("Change")).clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(format!("Signed in as {user}")).truncate());
+                    });
+                    change
+                });
+                change.inner
+            }
+            None => ui.add(Button::new("Sign in")).clicked(),
+        });
+        if clicked.inner {
+            self.open_sign_in();
         }
     }
 
     fn actions(&mut self, ui: &mut Ui) {
         let on = self.saved.as_ref().is_some_and(|c| c.enabled) && self.running;
-        let unchanged = self.saved.as_ref() == Some(&self.form) && !self.sign_in;
+        let same = self.saved.as_ref() == Some(&self.form);
+        let unchanged = same && !self.sign_in;
         ui.horizontal(|ui| {
             if self.connecting.is_some() {
                 ui.add_enabled(false, primary("Connecting…"));
@@ -373,10 +429,12 @@ impl App {
             } else {
                 let name = match &self.saved {
                     Some(_) if unchanged => "Turn on",
+                    Some(_) if same => "Sign in",
                     Some(_) => "Save",
                     None => "Connect",
                 };
-                if ui.add(primary(name)).clicked() {
+                let complete = !self.sign_in || !self.user.trim().is_empty();
+                if ui.add_enabled(complete, primary(name)).clicked() {
                     self.connect(&ui.ctx().clone());
                 }
             }

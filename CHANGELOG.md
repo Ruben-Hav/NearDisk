@@ -3,6 +3,7 @@
 ## 0.7.0
 
 - NearDisk can have its own connection to the NAS, so that it no longer waits while another program copies something large. Sign in once in the window to get it.
+- The window shows who is signed in. Before, it had a checkbox that turned itself off after signing in.
 - Programs that read many places of a file at the same time, such as databases, get them faster.
 
 ## 0.6.2

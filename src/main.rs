@@ -208,6 +208,7 @@ impl Running {
                     needs_sign_in: true
                 }
             ),
+            own_name: self.engine.nas.own_name(),
             ..Status::default()
         }
     }
