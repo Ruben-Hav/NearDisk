@@ -27,6 +27,7 @@ The first index is built in the background. You can use the drive in the meantim
 - When the NAS can't be reached, you still see your folders, but files give an error instead of a copy that may be old.
 - A file that a program is editing is locked on the NAS too. Locks on only part of a file, which some databases use, only work between programs on your PC.
 - Windows sends everything to a NAS over one connection, so a large copy holds up the rest. NearDisk gets its own if you sign in once in its window.
+- Renaming and deleting files goes over a direct connection, which is faster than through Windows. If that connection breaks halfway, NearDisk first finds out what the NAS did. This can be turned off.
 - Permissions can't be changed through the drive.
 - Changes made elsewhere show up within seconds if the NAS reports them. Otherwise a folder is checked when you open it, and for as long as it stays open. If you also use the share through another drive letter on the same PC, an edit there can take up to 30 seconds.
 - Recently used files take up to 20 GB on your PC. You can change that or turn it off.
@@ -38,4 +39,4 @@ The first index is built in the background. You can use the drive in the meantim
 
 ## License
 
-[GPL-3.0](LICENSE). NearDisk uses [WinFsp - Windows File System Proxy](https://github.com/winfsp/winfsp), Copyright (C) Bill Zissimopoulos.
+[GPL-3.0](LICENSE). NearDisk uses [WinFsp - Windows File System Proxy](https://github.com/winfsp/winfsp), Copyright (C) Bill Zissimopoulos, and an adapted copy of [smb2](https://github.com/vdavid/smb2) by David Veszelovszki.

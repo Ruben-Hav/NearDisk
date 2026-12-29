@@ -49,7 +49,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(icon)
-            .with_inner_size([440.0, 610.0])
+            .with_inner_size([440.0, 656.0])
             .with_resizable(false)
             .with_maximize_button(false),
         centered: true,
@@ -352,6 +352,20 @@ impl App {
         });
         ui.label(
             RichText::new("Reads every photo and video once, while you don't use the drive.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.form.direct, "Rename and delete files faster");
+            let saved = self.saved.as_ref().is_some_and(|saved| saved.direct);
+            let ready = self.running && self.status.state == State::Ready;
+            if self.form.direct && saved && ready && !self.status.direct {
+                ui.weak("not connected");
+            }
+        });
+        ui.label(
+            RichText::new("Does that over its own connection instead of through Windows.")
                 .small()
                 .weak(),
         );

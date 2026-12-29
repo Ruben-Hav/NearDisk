@@ -42,6 +42,8 @@ pub struct Status {
     pub needs_sign_in: bool,
     /// The name of the NAS that only NearDisk uses, if there is one.
     pub own_name: Option<String>,
+    /// Whether renaming and deleting goes over a direct connection right now.
+    pub direct: bool,
     /// Seconds since 1970. An old value means the background app is not running.
     pub updated: u64,
 }

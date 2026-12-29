@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod direct;
 pub mod drive;
 pub mod engine;
 pub mod fetch;

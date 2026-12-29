@@ -12,6 +12,7 @@
 //! - A file that is open for writing is also open on the NAS, with the same locks.
 
 use crate::{
+    direct::{Answer, Direct, Marked},
     engine::Engine,
     index::{DIRECTORY, Entry, Item},
     nas::{Access, Buffer, NasFile, SHARE_ALL},
@@ -73,6 +74,12 @@ fn other(error: anyhow::Error) -> io::Error {
 fn time() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |d| d.as_nanos() as u64 / 100) + 116_444_736_000_000_000
+}
+
+/// Something that disappears when this is closed.
+enum Deleting {
+    Windows(Arc<NasFile>),
+    Direct(Marked),
 }
 
 /// A file that at least one program has open for changing it.
@@ -202,7 +209,7 @@ pub struct Writer {
     /// Bytes on their way.
     bytes: AtomicUsize,
     /// Files that disappear when these are closed.
-    deleting: Mutex<HashMap<i64, Arc<NasFile>>>,
+    deleting: Mutex<HashMap<i64, Deleting>>,
     /// How often in a row the NAS kept exactly what a program set.
     agreed: AtomicU32,
     /// Files that did not completely arrive on the NAS.
@@ -789,12 +796,59 @@ impl Writer {
     pub fn set_delete(&self, entry: &Entry, held: Option<&Held>, delete: bool) -> io::Result<()> {
         if !delete {
             let marked = self.deleting.lock().unwrap().remove(&entry.id);
-            return marked.map_or(Ok(()), |file| file.set_delete(false));
+            return match (marked, &self.engine.nas.direct) {
+                (Some(Deleting::Windows(file)), _) => file.set_delete(false),
+                (Some(Deleting::Direct(marked)), Some(direct)) => direct
+                    .keep(marked, &self.path(entry.id)?)
+                    .inspect_err(|error| self.unclear(error, &[entry.parent])),
+                _ => Ok(()),
+            };
+        }
+        if let Some((direct, entry)) = self.direct(entry.id, held)? {
+            match direct.mark(&self.path(entry.id)?, &entry.item) {
+                Answer::Done(marked) => {
+                    let marked = Deleting::Direct(marked);
+                    self.deleting.lock().unwrap().insert(entry.id, marked);
+                    return Ok(());
+                }
+                Answer::Not => {}
+                Answer::Unclear(error) => {
+                    self.unclear(&error, &[entry.parent]);
+                    return Err(error);
+                }
+            }
         }
         let file = self.open_for(DELETE, entry.id, held)?;
         file.set_delete(true)?;
-        self.deleting.lock().unwrap().insert(entry.id, file);
+        let marked = Deleting::Windows(file);
+        self.deleting.lock().unwrap().insert(entry.id, marked);
         Ok(())
+    }
+
+    /// The direct connection and how the file looks now, if that is the way to rename or delete
+    /// it. A file that is open for writing already has a way.
+    fn direct(&self, id: i64, held: Option<&Held>) -> io::Result<Option<(&Direct, Entry)>> {
+        let direct = self.engine.nas.direct.as_ref();
+        let Some(direct) = direct.filter(|direct| held.is_none() && direct.is_connected()) else {
+            return Ok(None);
+        };
+        self.engine.reachable()?;
+        // This waits until it is closed on the NAS.
+        if self.edit(id).is_some() {
+            return Ok(None);
+        }
+        let entry = self.engine.index.by_id(id).map_err(other)?;
+        Ok(entry
+            .filter(|entry| entry.item.attrs & (DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+            .map(|entry| (direct, entry)))
+    }
+
+    /// Has these folders read again, because nobody knows what the NAS did.
+    fn unclear(&self, error: &io::Error, folders: &[i64]) {
+        self.engine.report(error);
+        for folder in folders {
+            self.engine.read_soon(*folder, Duration::ZERO);
+        }
     }
 
     /// The program's own opening if that can be used for this, or a new one.
@@ -853,6 +907,20 @@ impl Writer {
         } else {
             format!("{folder}\\{name}")
         };
+        if let Some((direct, entry)) = self.direct(entry.id, held)? {
+            let from = self.path(entry.id)?;
+            let _changing = self.engine.changing(&[entry.parent, parent.id]);
+            match direct.rename(&from, &path, replace, &entry.item) {
+                Answer::Done(()) => {
+                    return index.rename(entry.id, parent.id, &name).map_err(other);
+                }
+                Answer::Not => {}
+                Answer::Unclear(error) => {
+                    self.unclear(&error, &[entry.parent, parent.id]);
+                    return Err(error);
+                }
+            }
+        }
         let file = self.open_for(DELETE, entry.id, held)?;
         let _changing = self.engine.changing(&[entry.parent, parent.id]);
         file.rename(&path, replace).inspect_err(|error| {
@@ -1026,18 +1094,31 @@ impl Writer {
             }
         }
         let current = self.engine.index.by_id(entry.id).map_err(other)?;
-        let parent = current.map_or(entry.parent, |current| current.parent);
+        let Entry { parent, item, .. } = current.unwrap_or_else(|| entry.clone());
         let _changing = self.engine.changing(&[parent]);
         let marked = self.deleting.lock().unwrap().remove(&entry.id);
-        let result = match marked {
-            Some(file) => {
-                drop(file);
+        let through_windows = || {
+            let file = self.open_for(DELETE, entry.id, held.as_ref())?;
+            file.set_delete(true)
+        };
+        let result = match (marked, &self.engine.nas.direct) {
+            (Some(Deleting::Direct(marked)), Some(direct)) => {
+                self.path(entry.id)
+                    .and_then(|path| match direct.delete(marked, &path, &item) {
+                        Answer::Done(()) => Ok(()),
+                        Answer::Not => through_windows(),
+                        Answer::Unclear(error) => {
+                            self.engine.report(&error);
+                            Err(error)
+                        }
+                    })
+            }
+            (Some(marked), _) => {
+                drop(marked);
                 Ok(())
             }
             // Some programs open a file with the request to delete it afterwards.
-            None => self
-                .open_for(DELETE, entry.id, held.as_ref())
-                .and_then(|file| file.set_delete(true)),
+            (None, _) => through_windows(),
         };
         if let Some(held) = held {
             let edit = held.edit.clone();

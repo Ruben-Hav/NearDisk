@@ -3,11 +3,23 @@
 use crate::{names, win::wide};
 use std::{io, ptr};
 use windows_sys::Win32::{
-    Foundation::{ERROR_LOGON_FAILURE, ERROR_SESSION_CREDENTIAL_CONFLICT, ERROR_SUCCESS},
+    Foundation::{
+        ERROR_LOGON_FAILURE, ERROR_SESSION_CREDENTIAL_CONFLICT, ERROR_SUCCESS,
+        SEC_I_CONTINUE_NEEDED,
+    },
     NetworkManagement::WNet::{NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection2W},
-    Security::Credentials::{
-        CRED_PERSIST_ENTERPRISE, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredFree, CredReadW,
-        CredWriteW,
+    Security::{
+        Authentication::Identity::{
+            AcquireCredentialsHandleW, DeleteSecurityContext, FreeContextBuffer,
+            FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_INTEGRITY, ISC_REQ_MUTUAL_AUTH,
+            ISC_REQ_REPLAY_DETECT, ISC_REQ_SEQUENCE_DETECT, InitializeSecurityContextW,
+            QueryContextAttributesW, SECBUFFER_TOKEN, SECPKG_ATTR_SESSION_KEY,
+            SECPKG_CRED_OUTBOUND, SecBuffer, SecBufferDesc, SecPkgContext_SessionKey,
+        },
+        Credentials::{
+            CRED_PERSIST_ENTERPRISE, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredFree, CredReadW,
+            CredWriteW, SecHandle,
+        },
     },
 };
 
@@ -109,6 +121,143 @@ fn sign_in_as_is(share: &str, user: &str, password: &str) -> io::Result<()> {
         unsafe { ptr::write_volatile(unit, 0) };
     }
     outcome
+}
+
+/// Has Windows sign in to a server the way it does for every program: with the account it
+/// remembers for it, or else the one of the user. NearDisk never sees the password.
+pub struct WindowsSignIn {
+    credentials: SecHandle,
+    /// Exists from the first step on.
+    context: Option<SecHandle>,
+    target: Vec<u16>,
+}
+
+fn refused(what: &str, code: i32) -> smb2::Error {
+    smb2::Error::Auth {
+        message: format!("{what}: {}", io::Error::from_raw_os_error(code)),
+    }
+}
+
+impl WindowsSignIn {
+    pub fn new(server: &str) -> smb2::Result<Self> {
+        let mut credentials = SecHandle::default();
+        let mut expires = 0;
+        // SAFETY: the texts end with a zero, and the rest may be missing.
+        let code = unsafe {
+            AcquireCredentialsHandleW(
+                ptr::null(),
+                wide("Negotiate").as_ptr(),
+                SECPKG_CRED_OUTBOUND,
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null(),
+                &mut credentials,
+                &mut expires,
+            )
+        };
+        if code != 0 {
+            return Err(refused("prepare the sign-in", code));
+        }
+        Ok(Self {
+            credentials,
+            context: None,
+            target: wide(format!("cifs/{server}")),
+        })
+    }
+}
+
+impl smb2::client::SignIn for WindowsSignIn {
+    fn step(&mut self, answer: &[u8]) -> smb2::Result<Vec<u8>> {
+        // Windows only reads this one.
+        let mut incoming = SecBuffer {
+            cbBuffer: answer.len() as u32,
+            BufferType: SECBUFFER_TOKEN,
+            pvBuffer: answer.as_ptr().cast_mut().cast(),
+        };
+        let mut outgoing = SecBuffer {
+            cbBuffer: 0,
+            BufferType: SECBUFFER_TOKEN,
+            pvBuffer: ptr::null_mut(),
+        };
+        let list = |buffer: &mut SecBuffer| SecBufferDesc {
+            ulVersion: 0,
+            cBuffers: 1,
+            pBuffers: buffer,
+        };
+        let input = list(&mut incoming);
+        let mut output = list(&mut outgoing);
+        let known = self.context.as_ref().map_or(ptr::null(), ptr::from_ref);
+        let mut context = self.context.unwrap_or_default();
+        let (mut granted, mut expires) = (0, 0);
+        // SAFETY: all of it stays alive during the call. Windows allocates the token, which is
+        // copied and then freed.
+        let (code, token) = unsafe {
+            let code = InitializeSecurityContextW(
+                &self.credentials,
+                known,
+                self.target.as_ptr(),
+                ISC_REQ_ALLOCATE_MEMORY
+                    | ISC_REQ_INTEGRITY
+                    | ISC_REQ_MUTUAL_AUTH
+                    | ISC_REQ_REPLAY_DETECT
+                    | ISC_REQ_SEQUENCE_DETECT,
+                0,
+                0,
+                if answer.is_empty() {
+                    ptr::null()
+                } else {
+                    &input
+                },
+                0,
+                &mut context,
+                &mut output,
+                &mut granted,
+                &mut expires,
+            );
+            let mut token = Vec::new();
+            if !outgoing.pvBuffer.is_null() {
+                let data = outgoing.pvBuffer.cast::<u8>();
+                token.extend(std::slice::from_raw_parts(data, outgoing.cbBuffer as usize));
+                FreeContextBuffer(outgoing.pvBuffer);
+            }
+            (code, token)
+        };
+        if code != 0 && code != SEC_I_CONTINUE_NEEDED {
+            return Err(refused("sign in", code));
+        }
+        self.context = Some(context);
+        Ok(token)
+    }
+
+    fn session_key(&mut self) -> smb2::Result<Vec<u8>> {
+        let mut key = SecPkgContext_SessionKey::default();
+        let context = self.context.as_ref().map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: Windows allocates the key, which is copied and then freed.
+        unsafe {
+            let code =
+                QueryContextAttributesW(context, SECPKG_ATTR_SESSION_KEY, (&raw mut key).cast());
+            if code != 0 || key.SessionKey.is_null() {
+                return Err(refused("get the key", code));
+            }
+            let length = key.SessionKeyLength as usize;
+            let copy = std::slice::from_raw_parts(key.SessionKey, length).to_vec();
+            FreeContextBuffer(key.SessionKey.cast());
+            Ok(copy)
+        }
+    }
+}
+
+impl Drop for WindowsSignIn {
+    fn drop(&mut self) {
+        // SAFETY: both came from Windows and are not used after this.
+        unsafe {
+            if let Some(context) = &self.context {
+                DeleteSecurityContext(context);
+            }
+            FreeCredentialsHandle(&self.credentials);
+        }
+    }
 }
 
 #[cfg(test)]

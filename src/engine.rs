@@ -228,6 +228,8 @@ impl Engine {
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.watch_for_others()));
         let engine = self.clone();
+        threads.push(thread::spawn(move || engine.tend()));
+        let engine = self.clone();
         threads.push(thread::spawn(move || engine.monitor()));
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.find_own_connection()));
@@ -820,6 +822,16 @@ impl Engine {
                 Connection::Undecided => Duration::from_millis(250),
                 _ => Duration::from_secs(5),
             });
+        }
+    }
+
+    /// Keeps the direct connection to the NAS going.
+    fn tend(&self) {
+        while !self.stop.load(Relaxed) {
+            if self.online() {
+                self.nas.tend();
+            }
+            self.pause(Duration::from_secs(1));
         }
     }
 

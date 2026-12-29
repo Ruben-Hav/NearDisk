@@ -8,6 +8,7 @@ use anyhow::Result;
 use neardisk::{
     cache::Cache,
     config::{self, Config},
+    direct::Direct,
     drive::Mount,
     engine::{Engine, join},
     fetch::Fetcher,
@@ -94,7 +95,11 @@ impl Running {
             .inspect_err(|error| log(&format!("open the cache: {error:#}")))
             .ok()
             .filter(|_| limit > 0);
-        let engine = Engine::new(index, Nas::new(&config.share));
+        let mut nas = Nas::new(&config.share);
+        if !config.direct {
+            nas.direct = None;
+        }
+        let engine = Engine::new(index, nas);
         let fetcher = Fetcher::new(engine.clone(), cache);
         let writer = Writer::new(engine.clone());
         let mount = Mount::new(&config, engine.clone(), fetcher.clone(), writer.clone())?;
@@ -163,6 +168,14 @@ impl Running {
         any
     }
 
+    fn log_messages(&self) {
+        if let Some(direct) = &self.engine.nas.direct {
+            for message in direct.take_messages() {
+                log(&format!("direct connection: {message}"));
+            }
+        }
+    }
+
     /// The last status, with what can change quickly as it is now.
     fn view(&self, status: &Status) -> View {
         let (saving, left) = self.writer.saving();
@@ -209,6 +222,12 @@ impl Running {
                 }
             ),
             own_name: self.engine.nas.own_name(),
+            direct: self
+                .engine
+                .nas
+                .direct
+                .as_ref()
+                .is_some_and(Direct::is_connected),
             ..Status::default()
         }
     }
@@ -265,6 +284,9 @@ fn run() -> Result<()> {
                 problem = message;
             }
             next_status = Instant::now();
+        }
+        if let Some(running) = &running {
+            running.log_messages();
         }
         let lost = running.as_ref().is_some_and(|running| running.lost(tray));
         if lost || Instant::now() >= next_status {

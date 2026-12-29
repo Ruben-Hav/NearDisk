@@ -17,6 +17,8 @@ pub struct Config {
     pub cache: u32,
     /// Has Windows make thumbnails for the whole drive in the background.
     pub thumbnails: bool,
+    /// Renames and deletes files over a connection of its own instead of through Windows.
+    pub direct: bool,
     pub enabled: bool,
 }
 
@@ -28,6 +30,7 @@ impl Default for Config {
             label: "NAS".into(),
             cache: 20,
             thumbnails: false,
+            direct: true,
             enabled: true,
         }
     }

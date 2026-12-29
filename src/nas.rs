@@ -1,6 +1,7 @@
 //! Reading and writing on the share through Windows' own SMB client.
 
 use crate::{
+    direct::Direct,
     index::Item,
     names::{answers, is_same, others},
     signin::saved_user,
@@ -70,6 +71,8 @@ pub struct Nas {
     whole_sectors: Arc<AtomicBool>,
     /// Whether that was tried.
     tried: AtomicBool,
+    /// For renaming and deleting files faster than Windows does. A local folder has none.
+    pub direct: Option<Direct>,
 }
 
 /// Whether an error means the NAS is unreachable, not that one file has a problem.
@@ -196,6 +199,7 @@ impl Nas {
             server: server.map(str::to_string),
             whole_sectors: Arc::default(),
             tried: AtomicBool::default(),
+            direct: server.and_then(|_| Direct::new(share)),
         }
     }
 
@@ -228,6 +232,23 @@ impl Nas {
         if place.connection != Connection::Own {
             place.connection = Connection::Undecided;
         }
+        drop(place);
+        if let Some(direct) = &self.direct {
+            direct.reconsider();
+        }
+    }
+
+    /// Keeps the direct connection going, see [`Direct::tend`].
+    pub fn tend(&self) {
+        let (Some(direct), Some(server)) = (&self.direct, &self.server) else {
+            return;
+        };
+        let own = self.own_name().filter(|own| {
+            // Windows may only know the account under the other name.
+            saved_user(server).is_none() && saved_user(own).is_some()
+        });
+        direct.sign_in_as(own.as_ref().unwrap_or(server));
+        direct.tend();
     }
 
     /// Looks for another name of the NAS and uses that from now on, see [`crate::names`]. What is
