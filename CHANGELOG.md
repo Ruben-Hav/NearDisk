@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- With its own connection to the NAS, something that was just made or moved on the drive could be missing for up to 10 seconds in other programs that use the NAS directly, such as through a mapped drive.
+
 ## 0.7.0
 
 - NearDisk can have its own connection to the NAS, so that it no longer waits while another program copies something large. Sign in once in the window to get it.

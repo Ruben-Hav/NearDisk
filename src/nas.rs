@@ -217,6 +217,11 @@ impl Nas {
         self.place.read().unwrap().own.clone()
     }
 
+    /// The folder under the name that other programs use, if that isn't [`Self::root`].
+    pub fn shared_root(&self) -> Option<Arc<PathBuf>> {
+        self.own_name().map(|_| self.root.clone())
+    }
+
     /// Has [`Self::find_own_connection`] try again, because the user may have signed in.
     pub fn reconsider(&self) {
         let mut place = self.place.write().unwrap();
@@ -809,9 +814,11 @@ mod tests {
             connection: Connection::Own,
             own: Some("192.0.2.1".into()),
         };
+        assert_eq!(nas.shared_root().unwrap(), nas.root);
         nas.reachable(Duration::from_secs(2));
         assert_eq!(nas.connection(), Connection::Undecided);
         assert_eq!(nas.root(), nas.root);
+        assert_eq!(nas.shared_root(), None);
         // A local folder, for tests, has nothing to share.
         assert_eq!(Nas::new(r"C:\folder").connection(), Connection::Own);
     }
@@ -845,6 +852,7 @@ mod tests {
         nas.find_own_connection(Duration::from_secs(2));
         if nas.connection() == Connection::Own {
             assert_ne!(nas.root(), before);
+            assert_eq!(nas.shared_root(), Some(before));
             file.write_at(&[2; 4096], 4096).unwrap();
             file.rename(r"sub\b", false).unwrap();
             assert_eq!(nas.item(r"sub\b", "b").unwrap().size, 8192);

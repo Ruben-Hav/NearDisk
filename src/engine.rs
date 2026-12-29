@@ -226,6 +226,8 @@ impl Engine {
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.watch()));
         let engine = self.clone();
+        threads.push(thread::spawn(move || engine.watch_for_others()));
+        let engine = self.clone();
         threads.push(thread::spawn(move || engine.monitor()));
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.find_own_connection()));
@@ -818,6 +820,31 @@ impl Engine {
                 Connection::Undecided => Duration::from_millis(250),
                 _ => Duration::from_secs(5),
             });
+        }
+    }
+
+    /// Windows remembers for 10 seconds what is in a folder, separately for each connection. It only
+    /// forgets that sooner if the NAS reports a change there. Without this, a file that was just
+    /// made on the drive would be missing for other programs that use the NAS directly.
+    fn watch_for_others(&self) {
+        while !self.stop.load(Relaxed) {
+            let mut wait = Duration::from_secs(2);
+            if self.online()
+                && let Some(root) = self.nas.shared_root()
+            {
+                let stop = || self.stop.load(Relaxed) || self.nas.shared_root().is_none();
+                let mut allowed = false;
+                let result = watch(&root, stop, |event| allowed |= event == Event::Watching);
+                if let Err(error) = result
+                    && !allowed
+                    && !is_offline(&error)
+                {
+                    // Then other programs can't use it either, and a NAS can lock out a PC that
+                    // keeps trying.
+                    wait = Duration::from_secs(600);
+                }
+            }
+            self.pause(wait);
         }
     }
 
