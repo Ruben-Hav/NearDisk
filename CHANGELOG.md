@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
 
 - Programs that jump around in a large file, such as databases, get small parts sooner. Before, every small part took a whole block of 256 KB.
 - Saving many small files is faster. The final date of a file is looked up after closing it, and whoever uses the file on this PC waits for that.

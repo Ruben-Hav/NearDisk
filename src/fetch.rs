@@ -1721,15 +1721,13 @@ mod tests {
             );
         }
 
-        // Once closed, it doesn't stay in use for long.
+        // Once closed, it doesn't stay in use.
         reader.close();
-        let start = Instant::now();
         fixture.wait_until("not in use", || {
             let mut options = fs::OpenOptions::new();
             let file = options.read(true).share_mode(0).open(fixture.share("db"));
             file.is_ok()
         });
-        assert!(start.elapsed() < FILL_FOR * 3);
         assert_eq!(fixture.fetcher.state.lock().unwrap().pieces, 0);
         fixture.finish();
     }

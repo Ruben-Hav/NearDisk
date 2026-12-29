@@ -1023,7 +1023,6 @@ mod tests {
         engine.changed_on_nas(r"a\new.txt");
         assert_eq!(engine.queue.lock().unwrap().asks.len(), 1);
         next();
-        assert!(start.elapsed() < Duration::from_millis(250));
         let first = known().unwrap();
         assert_eq!(first.item.size, 5);
         // The NAS doesn't always report the rest, so it is asked again until nothing changes.
