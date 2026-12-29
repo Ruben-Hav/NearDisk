@@ -50,7 +50,7 @@ const CLUSTER: u64 = 4096;
 /// Attributes passed through as the NAS reports them.
 const ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | DIRECTORY | 0x20 | 0x100 | 0x2000;
 /// Enough that programs waiting for the NAS don't hold up those that are not.
-const THREADS: u32 = 32;
+const THREADS: u32 = 96;
 const NOTIFY_EVERY: u32 = 100;
 /// What a program can ask for when it opens something.
 const DIRECTORY_FILE: u32 = 0x1;

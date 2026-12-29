@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Programs that read many places of a file at the same time, such as databases, get them faster.
+
 ## 0.6.2
 
 - Programs that jump around in a large file, such as databases, get small parts sooner. Before, every small part took a whole block of 256 KB.

@@ -29,6 +29,9 @@ const READERS: usize = 16;
 const PIECE: usize = 64 << 10;
 /// After this many pieces of one block, getting all of it is less work.
 const PIECES: usize = 4;
+/// The same for a program that has several reads on their way. The connection has little room left
+/// for whole blocks then.
+const PIECES_IN_PARALLEL: usize = 32;
 const SECTOR: u64 = 4096;
 /// Blocks to complete at once when no program is waiting for a piece of another one.
 const FILLERS: usize = 4;
@@ -701,7 +704,12 @@ impl Fetcher {
         while state.fills.len() > MAX_FILLS {
             state.fills.pop_front();
         }
-        let wants = most < PIECES;
+        let limit = if state.in_parallel() {
+            PIECES_IN_PARALLEL
+        } else {
+            PIECES
+        };
+        let wants = most < limit;
         state.pieces += usize::from(wants);
         if state.pieces > 1 {
             state.last_parallel = Some(Instant::now());
@@ -1124,13 +1132,10 @@ impl Fetcher {
                 continue;
             }
             let pausing = state.last_piece.is_none_or(|last| last.elapsed() > PAUSE);
-            let parallel = state
-                .last_parallel
-                .is_some_and(|last| last.elapsed() < PARALLEL_FOR);
             let limit = match state.pieces {
                 0 if pausing => FILLERS,
                 // One of these at a time hardly slows down a program that waits for each piece.
-                0 | 1 if !parallel => 1,
+                0 | 1 if !state.in_parallel() => 1,
                 _ => 0,
             };
             if state.filling >= limit {
@@ -1228,6 +1233,12 @@ impl Fetcher {
 }
 
 impl State {
+    /// Whether a program was waiting for a few pieces at once a moment ago.
+    fn in_parallel(&self) -> bool {
+        self.last_parallel
+            .is_some_and(|last| last.elapsed() < PARALLEL_FOR)
+    }
+
     /// Drops the blocks from memory that were used longest ago, until `bytes` are left.
     fn forget(&mut self, bytes: usize) {
         let mut all: Vec<_> = self
