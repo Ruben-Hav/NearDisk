@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - NearDisk can have its own connection to the NAS, so that it no longer waits while another program copies something large. Sign in once in the window to get it.
 - Programs that read many places of a file at the same time, such as databases, get them faster.
