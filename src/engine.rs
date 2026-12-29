@@ -5,7 +5,7 @@
 
 use crate::{
     index::{Action, DIRECTORY, Entry, Index, Item, ROOT, now},
-    nas::{Nas, Version, is_offline},
+    nas::{Connection, Nas, Version, is_offline},
     watch::{Event, watch},
 };
 use anyhow::Result;
@@ -227,6 +227,8 @@ impl Engine {
         threads.push(thread::spawn(move || engine.watch()));
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.monitor()));
+        let engine = self.clone();
+        threads.push(thread::spawn(move || engine.find_own_connection()));
         let engine = self.clone();
         threads.push(thread::spawn(move || engine.check_followed()));
         threads
@@ -798,15 +800,34 @@ impl Engine {
     /// Listens for changes made by other devices.
     fn watch(&self) {
         while !self.stop.load(Relaxed) {
-            if self.online() {
+            if self.online() && self.nas.connection() != Connection::Undecided {
+                let root = self.nas.root();
+                // It has to go on over the own connection once there is one.
+                let stop = || self.stop.load(Relaxed) || self.nas.root() != root;
                 // Anything read before the watch started may have changed unseen since. A NAS
                 // without notifications never gets here, and relies on the slow rescans.
-                let _ = watch(&self.nas.path(""), &self.stop, |event| match event {
+                let _ = watch(&root, stop, |event| match event {
                     Event::Changed(path) => self.changed_on_nas(&path),
                     Event::Watching | Event::Missed => self.verify_from.store(now(), Relaxed),
                 });
+                if self.nas.root() != root {
+                    continue;
+                }
             }
-            self.pause(Duration::from_secs(5));
+            self.pause(match self.nas.connection() {
+                Connection::Undecided => Duration::from_millis(250),
+                _ => Duration::from_secs(5),
+            });
+        }
+    }
+
+    /// Finding out can take a while, so nothing waits for it except the notifications.
+    fn find_own_connection(&self) {
+        while !self.stop.load(Relaxed) {
+            if self.online() && self.nas.connection() == Connection::Undecided {
+                self.nas.find_own_connection(Duration::from_secs(4));
+            }
+            self.pause(Duration::from_millis(500));
         }
     }
 

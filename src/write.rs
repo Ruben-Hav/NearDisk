@@ -848,7 +848,11 @@ impl Writer {
         if entry.is_dir() && inside {
             return Err(error(ERROR_INVALID_PARAMETER));
         }
-        let path = self.engine.nas.path(&folder).join(&name);
+        let path = if folder.is_empty() {
+            name.clone()
+        } else {
+            format!("{folder}\\{name}")
+        };
         let file = self.open_for(DELETE, entry.id, held)?;
         let _changing = self.engine.changing(&[entry.parent, parent.id]);
         file.rename(&path, replace).inspect_err(|error| {

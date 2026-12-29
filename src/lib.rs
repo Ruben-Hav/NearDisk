@@ -6,6 +6,7 @@ pub mod drive;
 pub mod engine;
 pub mod fetch;
 pub mod index;
+pub mod names;
 pub mod nas;
 pub mod signin;
 pub mod status;

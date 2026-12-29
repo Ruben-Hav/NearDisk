@@ -13,7 +13,7 @@ use neardisk::{
     fetch::Fetcher,
     index::Index,
     instance_name,
-    nas::Nas,
+    nas::{Connection, Nas},
     status::{State, Status},
     stop_name,
     thumbs::{self, Thumbnails},
@@ -202,6 +202,12 @@ impl Running {
             thumbnails: self.thumbnails.as_ref().map_or(0, |t| t.left()),
             total_space,
             free_space,
+            needs_sign_in: matches!(
+                self.engine.nas.connection(),
+                Connection::Shared {
+                    needs_sign_in: true
+                }
+            ),
             ..Status::default()
         }
     }
@@ -233,7 +239,10 @@ fn run() -> Result<()> {
             retry = Instant::now() + Duration::from_secs(15);
             let config = time.map(|_| Config::load());
             let same = matches!((&running, &config), (Some(r), Some(Ok(c))) if r.config == *c);
-            if !same {
+            if same && let Some(running) = &running {
+                // Someone can have signed in, which gives NearDisk a connection of its own.
+                running.engine.nas.reconsider();
+            } else {
                 if let Some(old) = running.take() {
                     old.stop(tray);
                 }

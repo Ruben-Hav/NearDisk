@@ -38,6 +38,8 @@ pub struct Status {
     pub thumbnails: u64,
     pub total_space: u64,
     pub free_space: u64,
+    /// Signing in once more would give NearDisk its own connection to the NAS.
+    pub needs_sign_in: bool,
     /// Seconds since 1970. An old value means the background app is not running.
     pub updated: u64,
 }

@@ -2,13 +2,14 @@
 
 use crate::{
     index::Item,
+    names::{answers, is_same, others},
+    signin::is_saved,
     win::{Handle, create_event, wide},
 };
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     ffi::OsString,
     io,
-    net::{TcpStream, ToSocketAddrs},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr,
@@ -27,6 +28,8 @@ use windows_sys::Win32::{
 /// How long to wait for something else that has a file open. That can be NearDisk itself, which
 /// may be reading ahead or closing it at that moment.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// How many other names of the NAS to try without a sign-in for them.
+const MAX_TRIES: usize = 2;
 pub const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 /// What a program may do with a file, and what others may do with it in the meantime. The NAS
@@ -37,8 +40,30 @@ pub struct Access {
     pub share: u32,
 }
 
+/// Whether other programs use the same connection to the NAS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// Not known yet. Until then, it is shared.
+    Undecided,
+    Own,
+    Shared {
+        /// Signing in once would give NearDisk its own.
+        needs_sign_in: bool,
+    },
+}
+
+/// The server and the folder on it, as they are used now.
+struct Place {
+    root: Arc<PathBuf>,
+    connection: Connection,
+    /// The name of the server that only NearDisk uses.
+    own: Option<String>,
+}
+
 pub struct Nas {
-    root: PathBuf,
+    place: RwLock<Place>,
+    /// As in the settings.
+    root: Arc<PathBuf>,
     server: Option<String>,
     /// Whether the server only takes whole sectors past Windows' cache. Windows does, Samba
     /// doesn't.
@@ -153,27 +178,85 @@ impl Drop for Buffer {
 impl Nas {
     /// `share` is `\\server\share\...`; a local folder also works, for tests.
     pub fn new(share: &str) -> Self {
-        match share.strip_prefix(r"\\") {
-            Some(rest) if !rest.starts_with('?') => Self {
-                root: format!(r"\\?\UNC\{rest}").into(),
-                server: rest.split('\\').next().map(str::to_string),
-                whole_sectors: Arc::default(),
-                tried: AtomicBool::default(),
-            },
-            _ => Self {
-                root: share.into(),
-                server: None,
-                whole_sectors: Arc::default(),
-                tried: AtomicBool::default(),
-            },
+        let rest = share.strip_prefix(r"\\").filter(|r| !r.starts_with('?'));
+        let server = rest.and_then(|rest| rest.split('\\').next());
+        let root = rest.map_or_else(|| share.into(), |rest| format!(r"\\?\UNC\{rest}"));
+        let root = Arc::new(PathBuf::from(root));
+        let connection = match server {
+            Some(_) => Connection::Undecided,
+            None => Connection::Own,
+        };
+        Self {
+            place: RwLock::new(Place {
+                root: root.clone(),
+                connection,
+                own: None,
+            }),
+            root,
+            server: server.map(str::to_string),
+            whole_sectors: Arc::default(),
+            tried: AtomicBool::default(),
         }
     }
 
+    /// The folder on the server. That can be under another name than in the settings.
+    pub fn root(&self) -> Arc<PathBuf> {
+        self.place.read().unwrap().root.clone()
+    }
+
     pub fn path(&self, relative: &str) -> PathBuf {
-        if relative.is_empty() {
-            self.root.clone()
+        below(&self.root(), relative)
+    }
+
+    pub fn connection(&self) -> Connection {
+        self.place.read().unwrap().connection
+    }
+
+    /// Has [`Self::find_own_connection`] try again, because the user may have signed in.
+    pub fn reconsider(&self) {
+        let mut place = self.place.write().unwrap();
+        if place.connection != Connection::Own {
+            place.connection = Connection::Undecided;
+        }
+    }
+
+    /// Looks for another name of the NAS and uses that from now on, see [`crate::names`]. What is
+    /// open already stays as it is. Does nothing if the NAS can't be reached.
+    pub fn find_own_connection(&self, timeout: Duration) {
+        let Some(server) = &self.server else {
+            return;
+        };
+        if !answers(server, timeout) {
+            return;
+        }
+        let names = others(server);
+        // Trying a name without a sign-in would only make the NAS refuse it, and some of them lock
+        // a PC out after a few times. Without a sign-in for the usual name, it may not be needed.
+        let saved: Vec<_> = names.iter().filter(|name| is_saved(name)).collect();
+        let tries = if saved.is_empty() && !is_saved(server) {
+            names.iter().take(MAX_TRIES).collect()
         } else {
-            self.root.join(relative)
+            saved
+        };
+        let start = r"\\?\UNC\";
+        let rest = self
+            .root
+            .to_str()
+            .and_then(|root| root.strip_prefix(start)?.get(server.len()..));
+        let found = tries.into_iter().find_map(|name| {
+            let root = PathBuf::from(format!("{start}{name}{}", rest?));
+            open(&root, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS).ok()?;
+            Some((name.clone(), root))
+        });
+        let mut place = self.place.write().unwrap();
+        if let Some((name, root)) = found {
+            place.root = Arc::new(root);
+            place.own = Some(name);
+            place.connection = Connection::Own;
+        } else {
+            place.connection = Connection::Shared {
+                needs_sign_in: !names.is_empty(),
+            };
         }
     }
 
@@ -260,9 +343,15 @@ impl Nas {
         let Some(server) = &self.server else {
             return self.root.exists();
         };
-        (server.as_str(), 445)
-            .to_socket_addrs()
-            .is_ok_and(|mut all| all.any(|a| TcpStream::connect_timeout(&a, timeout).is_ok()))
+        let own = self.place.read().unwrap().own.clone();
+        if own.is_some_and(|own| !is_same(&own, server)) {
+            // The NAS got another address, and the old one can belong to something else now.
+            let mut place = self.place.write().unwrap();
+            place.root = self.root.clone();
+            place.own = None;
+            place.connection = Connection::Undecided;
+        }
+        answers(server, timeout)
     }
 
     /// Opens a file for [`NasFile::read_block`], past Windows' own cache: NearDisk has one.
@@ -272,26 +361,31 @@ impl Nas {
             rights: GENERIC_READ,
             share: SHARE_ALL,
         };
-        let handle = open_with(&self.path(relative), access, OPEN_EXISTING, flags)?;
-        Ok(NasFile::new(handle, Some(self.again(access))))
+        let root = self.root();
+        let handle = open_with(&below(&root, relative), access, OPEN_EXISTING, flags)?;
+        Ok(NasFile::new(handle, root, Some(self.again(access))))
     }
 
     /// Opens a file or folder the way a program did.
     pub fn open_as(&self, relative: &str, access: Access) -> io::Result<NasFile> {
         let flags = self.direct() | FILE_FLAG_BACKUP_SEMANTICS;
-        let path = self.path(relative);
+        let root = self.root();
+        let path = below(&root, relative);
         patiently(&[ERROR_SHARING_VIOLATION], || {
-            self.opened(open_with(&path, access, OPEN_EXISTING, flags)?, access)
+            let handle = open_with(&path, access, OPEN_EXISTING, flags)?;
+            self.opened(handle, root.clone(), access)
         })
     }
 
     /// Creates a file. Fails if there already is something with that name.
     pub fn create(&self, relative: &str, access: Access, attributes: u32) -> io::Result<NasFile> {
         let flags = self.direct() | attributes;
-        let path = self.path(relative);
+        let root = self.root();
+        let path = below(&root, relative);
         // A file with this name that was just deleted can still be on its way out.
         patiently(&[ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED], || {
-            self.opened(open_with(&path, access, CREATE_NEW, flags)?, access)
+            let handle = open_with(&path, access, CREATE_NEW, flags)?;
+            self.opened(handle, root.clone(), access)
         })
     }
 
@@ -319,9 +413,9 @@ impl Nas {
         }
     }
 
-    fn opened(&self, handle: Handle, access: Access) -> io::Result<NasFile> {
+    fn opened(&self, handle: Handle, root: Arc<PathBuf>, access: Access) -> io::Result<NasFile> {
         let direct = self.direct() & FILE_FLAG_NO_BUFFERING != 0;
-        let file = NasFile::new(handle, direct.then(|| self.again(access)));
+        let file = NasFile::new(handle, root, direct.then(|| self.again(access)));
         if direct && access.rights & FILE_READ_DATA != 0 && !self.tried.swap(true, Relaxed) {
             // Find out now, because opening it again later would give up its locks for a moment.
             let _ = file.read_at(&mut [0], 0);
@@ -339,17 +433,26 @@ impl Nas {
     pub fn item(&self, relative: &str, name: &str) -> io::Result<Item> {
         // Without the second one, Windows gives an answer that can be 10 seconds old.
         let access = FILE_READ_ATTRIBUTES | FILE_READ_EA;
-        open(&self.path(relative), access, 0)
-            .map(|handle| NasFile::new(handle, None))?
-            .item(name)
+        let root = self.root();
+        let handle = open(&below(&root, relative), access, 0)?;
+        NasFile::new(handle, root, None).item(name)
     }
 
     /// Opens a file for reading any part of it with [`NasFile::read_at`].
     pub fn open_buffered(&self, relative: &str) -> io::Result<NasFile> {
         // Without the second one, Windows reads ahead as well, and gets much more than is needed.
         let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-        let handle = open(&self.path(relative), GENERIC_READ, flags)?;
-        Ok(NasFile::new(handle, None))
+        let root = self.root();
+        let handle = open(&below(&root, relative), GENERIC_READ, flags)?;
+        Ok(NasFile::new(handle, root, None))
+    }
+}
+
+fn below(root: &Path, relative: &str) -> PathBuf {
+    if relative.is_empty() {
+        root.into()
+    } else {
+        root.join(relative)
     }
 }
 
@@ -416,6 +519,8 @@ pub fn space(folder: &Path) -> io::Result<(u64, u64)> {
 /// An open file on the NAS. Reads can overlap, so one slow read doesn't hold up the rest.
 pub struct NasFile {
     handle: RwLock<Handle>,
+    /// What [`Nas::root`] was when it was opened.
+    root: Arc<PathBuf>,
     /// How to open it again if the server only takes whole sectors.
     again: Mutex<Option<Again>>,
 }
@@ -429,9 +534,10 @@ struct Again {
 const ANY_SIZE: u32 = FILE_FLAG_OVERLAPPED | FILE_FLAG_WRITE_THROUGH;
 
 impl NasFile {
-    fn new(handle: Handle, again: Option<Again>) -> Self {
+    fn new(handle: Handle, root: Arc<PathBuf>, again: Option<Again>) -> Self {
         Self {
             handle: RwLock::new(handle),
+            root,
             again: Mutex::new(again),
         }
     }
@@ -537,10 +643,11 @@ impl NasFile {
         })
     }
 
-    /// Gives it another full path on the same share.
-    pub fn rename(&self, path: &Path, replace: bool) -> io::Result<()> {
+    /// Gives it another path on the share.
+    pub fn rename(&self, relative: &str, replace: bool) -> io::Result<()> {
         const NAME: usize = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-        let name = wide(path);
+        // Windows only accepts the server name that the file was opened with.
+        let name = wide(below(&self.root, relative));
         let size = NAME + size_of_val(&name[..]);
         // u64 because the structure has to be aligned.
         let mut buffer = vec![0u64; size.div_ceil(8).max(size_of::<FILE_RENAME_INFO>() / 8 + 1)];
@@ -673,6 +780,76 @@ mod tests {
             r"\\?\UNC\nas\share\sub\a\b"
         );
         assert_eq!(nas.server.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn keeps_working_without_an_own_connection() {
+        let nas = Nas::new(r"\\localhost\no-such-share-of-neardisk\sub");
+        assert_eq!(nas.connection(), Connection::Undecided);
+        nas.find_own_connection(Duration::from_secs(2));
+        // Undecided if this PC doesn't share anything at all.
+        assert_ne!(nas.connection(), Connection::Own);
+        assert_eq!(
+            nas.path("a").to_str().unwrap(),
+            r"\\?\UNC\localhost\no-such-share-of-neardisk\sub\a"
+        );
+        nas.reconsider();
+        assert_eq!(nas.connection(), Connection::Undecided);
+        // As if the NAS had this address before.
+        *nas.place.write().unwrap() = Place {
+            root: Arc::new(r"\\?\UNC\192.0.2.1\share".into()),
+            connection: Connection::Own,
+            own: Some("192.0.2.1".into()),
+        };
+        nas.reachable(Duration::from_secs(2));
+        assert_eq!(nas.connection(), Connection::Undecided);
+        assert_eq!(nas.root(), nas.root);
+        // A local folder, for tests, has nothing to share.
+        assert_eq!(Nas::new(r"C:\folder").connection(), Connection::Own);
+    }
+
+    #[test]
+    fn a_file_stays_usable_when_the_connection_changes() {
+        let folder = std::env::temp_dir().join(format!("neardisk-own-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let path = folder.to_str().unwrap();
+        // Windows shares the first one with administrators, and often the second one with everyone.
+        let shares = [
+            (r"C:\", r"\\localhost\C$\"),
+            (r"C:\Users\", r"\\localhost\Users\"),
+        ];
+        let mut found = shares
+            .iter()
+            .filter_map(|(start, share)| Some(format!("{share}{}", path.strip_prefix(start)?)))
+            .map(|share| Nas::new(&share))
+            .filter(|nas| nas.list("").is_ok());
+        let Some(nas) = found.next() else {
+            std::fs::remove_dir_all(folder).unwrap();
+            return;
+        };
+        let access = Access {
+            rights: FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            share: SHARE_ALL,
+        };
+        let file = nas.create("a", access, FILE_ATTRIBUTE_NORMAL).unwrap();
+        file.write_at(&[1; 4096], 0).unwrap();
+        let before = nas.root();
+        nas.find_own_connection(Duration::from_secs(2));
+        if nas.connection() == Connection::Own {
+            assert_ne!(nas.root(), before);
+            file.write_at(&[2; 4096], 4096).unwrap();
+            file.rename(r"sub\b", false).unwrap();
+            assert_eq!(nas.item(r"sub\b", "b").unwrap().size, 8192);
+            let again = nas.open_as(r"sub\b", access).unwrap();
+            again.rename("c", false).unwrap();
+            assert_eq!(nas.list("").unwrap().len(), 2);
+            // Nothing changes as long as the NAS answers under this name.
+            assert!(nas.reachable(Duration::from_secs(2)));
+            nas.reconsider();
+            assert_eq!(nas.connection(), Connection::Own);
+        }
+        drop(file);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

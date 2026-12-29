@@ -1,7 +1,7 @@
 //! Change notifications from the NAS. They are hints: anything missed is found by rescans.
 
 use crate::win::{Handle, create_event, wait, wide};
-use std::{io, path::Path, ptr, sync::atomic::AtomicBool, sync::atomic::Ordering::Relaxed};
+use std::{io, path::Path, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_IO_PENDING, GetLastError, INVALID_HANDLE_VALUE},
     Storage::FileSystem::*,
@@ -24,8 +24,12 @@ pub enum Event {
 /// SMB allows at most 64 KiB per notification.
 const BUFFER: usize = 65536;
 
-/// Reports changes until `stop` is set or the connection breaks.
-pub fn watch(root: &Path, stop: &AtomicBool, mut report: impl FnMut(Event)) -> io::Result<()> {
+/// Reports changes until `stop` says so or the connection breaks.
+pub fn watch(
+    root: &Path,
+    stop: impl Fn() -> bool,
+    mut report: impl FnMut(Event),
+) -> io::Result<()> {
     let folder = unsafe {
         CreateFileW(
             wide(root).as_ptr(),
@@ -45,7 +49,7 @@ pub fn watch(root: &Path, stop: &AtomicBool, mut report: impl FnMut(Event)) -> i
     // u32 because the records must be aligned.
     let mut buffer = vec![0u32; BUFFER / 4];
     let mut started = false;
-    while !stop.load(Relaxed) {
+    while !stop() {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event.0;
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -75,7 +79,7 @@ pub fn watch(root: &Path, stop: &AtomicBool, mut report: impl FnMut(Event)) -> i
             report(Event::Watching);
         }
         while !wait(&event, 500) {
-            if stop.load(Relaxed) {
+            if stop() {
                 let mut ignored = 0;
                 // Windows must let go of the buffer before it is freed.
                 unsafe {
@@ -133,7 +137,10 @@ fn parse(data: &[u8], report: &mut impl FnMut(Event)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
 
     fn record(name: &str, next: u32) -> Vec<u8> {
         let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -172,11 +179,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("neardisk-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join("sub")).unwrap();
-        let stop = AtomicBool::new(false);
+        let stop = Cell::new(false);
         let start = Instant::now();
-        watch(&folder, &stop, |event| match event {
+        let stopped = || stop.get();
+        watch(&folder, stopped, |event| match event {
             Event::Watching => std::fs::write(folder.join(r"sub\new.txt"), "x").unwrap(),
-            Event::Changed(path) if path == r"sub\new.txt" => stop.store(true, Relaxed),
+            Event::Changed(path) if path == r"sub\new.txt" => stop.set(true),
             _ => assert!(start.elapsed() < Duration::from_secs(10)),
         })
         .unwrap();

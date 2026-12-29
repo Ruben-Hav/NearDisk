@@ -1,12 +1,13 @@
 //! Signing in to a NAS. Passwords go to Windows' own Credential Manager and nowhere else.
 
-use crate::win::wide;
+use crate::{names, win::wide};
 use std::{io, ptr};
 use windows_sys::Win32::{
-    Foundation::ERROR_SUCCESS,
+    Foundation::{ERROR_LOGON_FAILURE, ERROR_SESSION_CREDENTIAL_CONFLICT, ERROR_SUCCESS},
     NetworkManagement::WNet::{NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection2W},
     Security::Credentials::{
-        CRED_PERSIST_ENTERPRISE, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredWriteW,
+        CRED_PERSIST_ENTERPRISE, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredFree, CredReadW,
+        CredWriteW,
     },
 };
 
@@ -19,8 +20,51 @@ fn server(share: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Signs in now, and has Windows remember it only if the NAS accepts it.
+/// Whether Windows remembers how to sign in to a server. It never tells the password.
+pub fn is_saved(server: &str) -> bool {
+    let mut found = ptr::null_mut();
+    let target = wide(server);
+    // SAFETY: Windows sets `found` to something that has to be freed only if this succeeds.
+    unsafe {
+        let saved = CredReadW(target.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0, &mut found) != 0;
+        if saved {
+            CredFree(found.cast());
+        }
+        saved
+    }
+}
+
+/// Signs in now, and has Windows remember it only if the NAS accepts it. That also happens for
+/// another name of the NAS, so that NearDisk can have a connection of its own.
 pub fn sign_in(share: &str, user: &str, password: &str) -> io::Result<()> {
+    let is = |result: &io::Result<()>, code: u32| {
+        let error = result.as_ref().err().and_then(io::Error::raw_os_error);
+        error == Some(code as i32)
+    };
+    let first = sign_in_as_is(share, user, password);
+    // Another program can be signed in already, with the user name written differently.
+    let conflict = is(&first, ERROR_SESSION_CREDENTIAL_CONFLICT);
+    if first.is_err() && !conflict {
+        return first;
+    }
+    let server = server(share);
+    let rest = share.trim_start_matches('\\');
+    let rest = rest.get(server.len()..).unwrap_or("");
+    for name in names::others(server) {
+        let other = sign_in_as_is(&format!(r"\\{name}{rest}"), user, password);
+        if other.is_ok() {
+            return Ok(());
+        }
+        // A NAS can lock out someone who gets it wrong too often. If the password was right a
+        // moment ago, only this name is the problem.
+        if conflict && is(&other, ERROR_LOGON_FAILURE) {
+            return other;
+        }
+    }
+    first
+}
+
+fn sign_in_as_is(share: &str, user: &str, password: &str) -> io::Result<()> {
     // Windows signs in to a share, not to a folder inside it.
     let root: Vec<&str> = share.trim_start_matches('\\').split('\\').take(2).collect();
     let mut remote = wide(format!(r"\\{}", root.join("\\")));
@@ -65,5 +109,6 @@ mod tests {
     fn finds_the_server_name() {
         assert_eq!(super::server(r"\\nas\share\folder"), "nas");
         assert_eq!(super::server(""), "");
+        assert!(!super::is_saved("no-such-server.invalid"));
     }
 }

@@ -332,6 +332,13 @@ impl App {
                 .weak(),
         );
         ui.add_space(8.0);
+        if self.running && self.status.needs_sign_in && !self.sign_in {
+            ui.label(
+                "The drive can be slow while other programs copy to your NAS. \
+                 Sign in once to give it its own connection.",
+            );
+            ui.add_space(2.0);
+        }
         ui.checkbox(&mut self.sign_in, "Sign in with a user name and password");
         if self.sign_in {
             ui.add_space(4.0);
