@@ -51,7 +51,7 @@ const CLUSTER: u64 = 4096;
 const ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | DIRECTORY | 0x20 | 0x100 | 0x2000;
 /// Enough that programs waiting for the NAS don't hold up those that are not.
 const THREADS: u32 = 32;
-const NOTIFY_EVERY: u32 = 250;
+const NOTIFY_EVERY: u32 = 100;
 /// What a program can ask for when it opens something.
 const DIRECTORY_FILE: u32 = 0x1;
 const WRITE_THROUGH: u32 = 0x2;
@@ -205,8 +205,10 @@ impl Drive {
     /// The current state of something, including what programs are changing about it right now.
     /// `None` if it was deleted.
     fn current(&self, entry: &Entry) -> Option<Entry> {
+        // In this order, because the index knows more after a file was closed.
+        let view = self.writer.view(entry.id);
         let mut current = self.engine.index.by_id(entry.id).ok().flatten()?;
-        if let Some(item) = self.writer.view(entry.id) {
+        if let Some(item) = view {
             current.item = item;
         }
         Some(current)
@@ -324,7 +326,7 @@ impl Drive {
         drop(open.following.lock().unwrap().take());
         let held = open.held.lock().unwrap().take();
         if let Some(held) = held {
-            self.writer.release(held);
+            self.writer.release_soon(held);
         }
     }
 
@@ -709,9 +711,10 @@ impl NotifyingFileSystemContext<()> for Drive {
                 FILE_NOTIFY_CHANGE_FILE_NAME
             };
             (info.action, info.filter) = match note.action {
-                Action::Added => (1, name),
-                Action::Removed => (2, name),
-                Action::Modified => (
+                None => (0, 0),
+                Some(Action::Added) => (1, name),
+                Some(Action::Removed) => (2, name),
+                Some(Action::Modified) => (
                     3,
                     FILE_NOTIFY_CHANGE_ATTRIBUTES
                         | FILE_NOTIFY_CHANGE_SIZE

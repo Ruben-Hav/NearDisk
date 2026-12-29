@@ -6,6 +6,8 @@
 //! - The first write to a file, and any write that a program wants to be sure of, is only
 //!   reported as done when the NAS has it.
 //! - Closing a file, flushing it, renaming it or setting its date waits for everything before it.
+//! - When a program closes a file, the NAS has all of it. Asking the NAS for the final date happens
+//!   right after that, and whoever uses the file on this PC in the meantime waits for the answer.
 //! - Once anything goes wrong, everything after that fails as well, so programs notice.
 //! - A file that is open for writing is also open on the NAS, with the same locks.
 
@@ -34,6 +36,9 @@ const SENDERS: usize = 16;
 const PIECE: usize = 4 << 20;
 /// How many pieces of one file can be on their way.
 const PIECES: usize = 4;
+/// Files to finish closing at once. A program that is faster than this has to wait for it.
+const CLOSERS: usize = 8;
+const MAX_CLOSING: usize = 32;
 /// A file that gets this much larger is given its new size first, which makes writing it faster.
 /// For smaller ones, that isn't worth the time it takes.
 const LARGE: u64 = 2 << 20;
@@ -83,6 +88,8 @@ struct State {
     /// The file as programs see it, with everything that is still on its way.
     item: Item,
     users: usize,
+    /// How many of those are being closed in the background.
+    closing: usize,
     /// Whether it was made by the program that has it open now.
     new: bool,
     /// Whether the index still has to hear about something.
@@ -189,6 +196,9 @@ pub struct Writer {
     count: AtomicUsize,
     jobs: Mutex<VecDeque<Job>>,
     for_senders: Condvar,
+    /// Files that programs closed, and that the NAS already has completely.
+    closing: Mutex<VecDeque<Held>>,
+    for_closers: Condvar,
     /// Bytes on their way.
     bytes: AtomicUsize,
     /// Files that disappear when these are closed.
@@ -210,6 +220,8 @@ impl Writer {
             count: AtomicUsize::new(0),
             jobs: Mutex::default(),
             for_senders: Condvar::new(),
+            closing: Mutex::default(),
+            for_closers: Condvar::new(),
             bytes: AtomicUsize::new(0),
             deleting: Mutex::default(),
             agreed: AtomicU32::new(0),
@@ -220,11 +232,13 @@ impl Writer {
     }
 
     pub fn start(self: &Arc<Self>) -> Vec<thread::JoinHandle<()>> {
-        let start = |_| {
+        let start = |work: fn(&Self)| {
             let writer = self.clone();
-            thread::spawn(move || writer.send_pieces())
+            thread::spawn(move || work(&writer))
         };
-        (0..SENDERS).map(start).collect()
+        let senders = (0..SENDERS).map(|_| start(Self::send_pieces));
+        let closers = (0..CLOSERS).map(|_| start(Self::close_files));
+        senders.chain(closers).collect()
     }
 
     /// Sends what is left, and stops.
@@ -236,6 +250,8 @@ impl Writer {
         self.stop.store(true, Relaxed);
         drop(self.jobs.lock().unwrap());
         self.for_senders.notify_all();
+        drop(self.closing.lock().unwrap());
+        self.for_closers.notify_all();
     }
 
     /// Files that were closed before the NAS had all of it, since the last time this was asked.
@@ -291,18 +307,48 @@ impl Writer {
         path.ok_or_else(|| error(ERROR_FILE_NOT_FOUND))
     }
 
+    /// A file that programs have open for changing it. Waits if it is being closed, because it is
+    /// still in use on the NAS then.
     fn edit(&self, id: i64) -> Option<Arc<Edit>> {
+        loop {
+            let edit = self.any_edit(id)?;
+            let state = edit.state.lock().unwrap();
+            if state.closing == 0 {
+                drop(state);
+                return Some(edit);
+            }
+            drop(edit.settled.wait(state).unwrap());
+        }
+    }
+
+    fn any_edit(&self, id: i64) -> Option<Arc<Edit>> {
         if self.count.load(Relaxed) == 0 {
             return None;
         }
         self.edits.lock().unwrap().get(&id).cloned()
     }
 
-    /// How a file looks to programs, if that is not what the index says.
+    /// Waits for everything that is being closed now.
+    fn wait_for_closing(&self) {
+        let edits: Vec<_> = self.edits.lock().unwrap().values().cloned().collect();
+        for edit in edits {
+            let state = edit.state.lock().unwrap();
+            drop(edit.settled.wait_while(state, |state| state.closing > 0));
+        }
+    }
+
+    /// How a file looks to programs, if that is not what the index says. If it is being closed,
+    /// this waits for what the NAS makes of it. The index can have that later than the caller
+    /// looked.
     pub fn view(&self, id: i64) -> Option<Item> {
-        let edit = self.edit(id)?;
+        let edit = self.any_edit(id)?;
         let state = edit.state.lock().unwrap();
-        state.modified.then(|| state.item.clone())
+        let closing = state.closing > 0;
+        let state = edit
+            .settled
+            .wait_while(state, |state| state.closing > 0)
+            .unwrap();
+        (closing || state.modified).then(|| state.item.clone())
     }
 
     /// The last thing known about a file that programs still have open.
@@ -326,6 +372,7 @@ impl Writer {
                 state: Mutex::new(State {
                     item: Item::default(),
                     users: 0,
+                    closing: 0,
                     new: false,
                     modified: false,
                     changes: 0,
@@ -349,10 +396,11 @@ impl Writer {
         edits[&id].clone()
     }
 
-    fn leave(&self, edit: &Edit) {
+    fn leave(&self, edit: &Edit, closing: bool) {
         let mut edits = self.edits.lock().unwrap();
         let mut state = edit.state.lock().unwrap();
         state.users -= 1;
+        state.closing -= usize::from(closing);
         if state.users == 0 {
             edits.remove(&edit.id);
             self.count.store(edits.len(), Relaxed);
@@ -362,6 +410,8 @@ impl Writer {
     /// Opens a file on the NAS for a program that may change it.
     pub fn hold(&self, entry: &Entry, access: Access) -> io::Result<Held> {
         self.engine.reachable()?;
+        // On the NAS, it can still be locked by the program that just closed it.
+        drop(self.edit(entry.id));
         let edit = self.join(entry.id);
         let open = || {
             let file = self
@@ -391,7 +441,7 @@ impl Writer {
         match open() {
             Ok(file) => Ok(Held { edit, file, access }),
             Err(error) => {
-                self.leave(&edit);
+                self.leave(&edit, false);
                 Err(error)
             }
         }
@@ -753,6 +803,7 @@ impl Writer {
             return Ok(held.file.clone());
         }
         self.engine.reachable()?;
+        drop(self.edit(id));
         let access = Access {
             rights: rights | FILE_READ_ATTRIBUTES,
             share: SHARE_ALL,
@@ -778,6 +829,12 @@ impl Writer {
         }
         let target = index.child(parent.id, &name).map_err(other)?;
         let target = target.filter(|target| target.id != entry.id);
+        if entry.is_dir() || target.as_ref().is_some_and(Entry::is_dir) {
+            // Anything in it can be in the way.
+            self.wait_for_closing();
+        } else if let Some(target) = &target {
+            drop(self.edit(target.id));
+        }
         if target.is_some() && !replace {
             return Err(error(ERROR_ALREADY_EXISTS));
         }
@@ -801,8 +858,46 @@ impl Writer {
         index.rename(entry.id, parent.id, &name).map_err(other)
     }
 
-    /// Call this when a program closes a file. Returns when the NAS has everything.
+    /// Call this when a program closes a file. Returns when the NAS has everything in it.
+    pub fn release_soon(&self, held: Held) {
+        let edit = held.edit.clone();
+        let mut state = self.settle_last(&edit);
+        if state.modified {
+            let mut closing = self.closing.lock().unwrap();
+            if closing.len() < MAX_CLOSING && !self.stop.load(Relaxed) {
+                state.closing += 1;
+                drop(state);
+                closing.push_back(held);
+                drop(closing);
+                self.for_closers.notify_one();
+                return;
+            }
+        }
+        drop(state);
+        self.release(held);
+    }
+
+    fn close_files(&self) {
+        let mut closing = self.closing.lock().unwrap();
+        loop {
+            if let Some(held) = closing.pop_front() {
+                drop(closing);
+                self.finish(held, true);
+                closing = self.closing.lock().unwrap();
+            } else if self.stop.load(Relaxed) {
+                return;
+            } else {
+                closing = self.for_closers.wait(closing).unwrap();
+            }
+        }
+    }
+
+    /// The same, but returns when the file is closed on the NAS as well.
     pub fn release(&self, held: Held) {
+        self.finish(held, false);
+    }
+
+    fn finish(&self, held: Held, closing: bool) {
         let edit = held.edit.clone();
         let state = self.settle_last(&edit);
         if state.modified {
@@ -833,7 +928,8 @@ impl Writer {
             drop(state);
             drop(held);
         }
-        self.leave(&edit);
+        self.leave(&edit, closing);
+        edit.settled.notify_all();
     }
 
     /// Closes a changed file that the NAS has completely. Returns how the NAS has it now.
@@ -942,7 +1038,7 @@ impl Writer {
         if let Some(held) = held {
             let edit = held.edit.clone();
             drop(held);
-            self.leave(&edit);
+            self.leave(&edit, false);
         }
         if let Err(error) = result {
             self.engine.read_soon(parent, Duration::ZERO);
@@ -1405,6 +1501,72 @@ mod tests {
         save("checked", 0, true);
         fixture.assert_known("checked");
         assert_eq!(writer.agreed.load(Relaxed), 0);
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_file_that_is_being_closed_is_never_seen_halfway() {
+        let fixture = Fixture::new("closing", true);
+        let writer = &fixture.writer;
+        let mut dice = Dice(9);
+        for i in 0..150 {
+            let name = format!("{i}.txt");
+            let share = [SHARE_ALL, FILE_SHARE_READ, 0][i % 3];
+            let access = Access {
+                share,
+                ..READ_WRITE
+            };
+            let (entry, held) = writer.create(&name, access, 0, false).unwrap();
+            let held = held.unwrap();
+            let length = 1 + dice.roll(9000);
+            let data = dice.bytes(length);
+            fixture.write(&held, &data, 0);
+            writer.release_soon(held);
+            match i % 5 {
+                // Whatever is seen first has to be what the NAS says from then on.
+                0 => {
+                    let view = writer.view(entry.id);
+                    let known = fixture.engine.index.by_id(entry.id).unwrap().unwrap().item;
+                    let seen = view.unwrap_or_else(|| known.clone());
+                    assert_eq!(seen.version(), known.version());
+                    assert_eq!(seen.version(), fixture.engine.nas.version(&name).unwrap());
+                }
+                1 => {
+                    let mut read = vec![0; data.len()];
+                    let length = writer.read(None, entry.id, &mut read, 0).unwrap();
+                    assert!(read[..length] == data);
+                }
+                // Even if it was opened without sharing it.
+                2 => {
+                    let held = writer.hold(&entry, READ_WRITE).unwrap();
+                    fixture.write(&held, b"!", data.len() as u64);
+                    writer.release_soon(held);
+                    writer.view(entry.id);
+                    assert_eq!(fixture.disk(&name).len(), data.len() + 1);
+                }
+                3 => {
+                    writer
+                        .rename(&entry, None, &format!("moved {i}"), false)
+                        .unwrap();
+                    assert!(fixture.disk(&format!("moved {i}")) == data);
+                }
+                _ => {
+                    fixture.delete(&entry).unwrap();
+                    assert!(!fixture.exists(&name));
+                }
+            }
+        }
+        // Closing many at once, and stopping before that is finished.
+        for i in 0..100 {
+            let (_, held) = fixture.create(&format!("last {i}"));
+            fixture.write(&held, &[7; 500], 0);
+            writer.release_soon(held);
+        }
+        writer.stop();
+        writer.wait_for_closing();
+        for i in 0..100 {
+            fixture.assert_known(&format!("last {i}"));
+        }
         fixture.finish();
     }
 

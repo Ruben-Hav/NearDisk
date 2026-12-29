@@ -24,6 +24,21 @@ use std::{
 
 /// Blocks to read ahead at once. In testing, about 4 MB on the way kept a connection full.
 const READERS: usize = 16;
+/// A program that jumps around in a file gets reads up to this size on their own. Whole blocks
+/// would fill the connection if it does several at once.
+const PIECE: usize = 64 << 10;
+/// After this many pieces of one block, getting all of it is less work.
+const PIECES: usize = 4;
+const SECTOR: u64 = 4096;
+/// Blocks to complete at once when no program is waiting for a piece of another one.
+const FILLERS: usize = 4;
+/// How many blocks to remember for that, and for how long after the program closed the file.
+const MAX_FILLS: usize = 1024;
+const FILL_FOR: Duration = Duration::from_secs(1);
+/// A program that read a piece this recently probably needs the next one soon.
+const PAUSE: Duration = Duration::from_millis(50);
+/// A program that waited for a few pieces at once this recently needs the whole connection.
+const PARALLEL_FOR: Duration = Duration::from_secs(1);
 /// Files to open early at once. More than this made a NAS slower, not faster.
 const OPENERS: usize = 8;
 /// Files to ask about at once. That is so little work for a NAS that more is simply faster.
@@ -49,6 +64,8 @@ const TOGETHER: Duration = Duration::from_secs(2);
 /// Blocks to keep in memory while files are being read.
 const MEMORY: usize = 128 << 20;
 const FORGET_AFTER: Duration = Duration::from_secs(20);
+/// The same without a cache on disk, because then everything has to come from the NAS again.
+const FORGET_AFTER_WITHOUT_CACHE: Duration = Duration::from_secs(300);
 /// The NAS is asked whether a file is still the same every time it is opened, and again after
 /// this long (ms). For the next files in a folder, that is done early as well.
 const TRUST: i64 = 2_000;
@@ -202,6 +219,8 @@ pub struct Reader {
     lent: Mutex<Option<Arc<NasFile>>>,
     source: Mutex<Option<Arc<Source>>>,
     pattern: Mutex<Pattern>,
+    /// Whether Windows was asked to let go of its copy.
+    uncached: AtomicBool,
 }
 
 impl Reader {
@@ -212,6 +231,7 @@ impl Reader {
             lent: Mutex::default(),
             source: Mutex::default(),
             pattern: Mutex::default(),
+            uncached: AtomicBool::new(false),
         }
     }
 }
@@ -327,6 +347,21 @@ enum Job {
     Hold(Arc<Source>),
 }
 
+/// A block that a program read pieces of.
+struct Fill {
+    source: Arc<Source>,
+    block: u32,
+    pieces: usize,
+    last: Instant,
+}
+
+impl Fill {
+    /// A file should not stay open on the NAS for long after a program closed it.
+    fn is_wanted(&self) -> bool {
+        !self.source.closed.load(Relaxed) || self.last.elapsed() < FILL_FOR
+    }
+}
+
 #[derive(Default)]
 struct State {
     memory: HashMap<Key, Cell>,
@@ -339,6 +374,16 @@ struct State {
     files: VecDeque<(Arc<Source>, Vec<u32>)>,
     /// The other blocks of those files, once they are open.
     later: VecDeque<(Arc<Source>, u32)>,
+    /// Blocks that a program read pieces of, to complete when there is time. The last one is
+    /// probably the most useful.
+    fills: VecDeque<Fill>,
+    /// How many are being completed.
+    filling: usize,
+    /// How many pieces programs are waiting for, and when they last did.
+    pieces: usize,
+    last_piece: Option<Instant>,
+    /// When there was last more than one.
+    last_parallel: Option<Instant>,
     /// Cached files that are probably next.
     checks: VecDeque<Arc<Source>>,
     asking: HashSet<Key>,
@@ -353,6 +398,7 @@ pub struct Fetcher {
     cache: Option<Cache>,
     state: Mutex<State>,
     for_readers: Condvar,
+    for_fillers: Condvar,
     for_openers: Condvar,
     for_checkers: Condvar,
     /// Blocks on their way to the cache.
@@ -373,6 +419,7 @@ impl Fetcher {
             cache,
             state: Mutex::default(),
             for_readers: Condvar::new(),
+            for_fillers: Condvar::new(),
             for_openers: Condvar::new(),
             for_checkers: Condvar::new(),
             keep,
@@ -392,6 +439,7 @@ impl Fetcher {
             })
         };
         let mut threads: Vec<_> = run(READERS, Self::read_blocks)
+            .chain(run(FILLERS, Self::fill_blocks))
             .chain(run(OPENERS, Self::open_files))
             .chain(run(CHECKERS, Self::check_files))
             .collect();
@@ -407,6 +455,7 @@ impl Fetcher {
         // Taking the lock makes sure that no thread misses this between checking and waiting.
         drop(self.state.lock().unwrap());
         self.for_readers.notify_all();
+        self.for_fillers.notify_all();
         self.for_openers.notify_all();
         self.for_checkers.notify_all();
     }
@@ -494,6 +543,9 @@ impl Fetcher {
         let mut state = self.state.lock().unwrap();
         state.files.retain(|(source, _)| is_other(source));
         state.later.retain(|(source, _)| is_other(source));
+        state
+            .fills
+            .retain(|fill| !fill.source.closed.load(Relaxed) || is_other(&fill.source));
         state.checks.retain(|source| {
             // Otherwise it would never be asked again.
             is_other(source)
@@ -589,6 +641,27 @@ impl Fetcher {
         }
         debug_assert!(until >= last);
 
+        // `keep` means that it jumped here.
+        if keep
+            && offset != 0
+            && size > WHOLE
+            && buffer.len() <= PIECE
+            && source.purpose == Purpose::Program
+            && (first..=last).any(|block| !self.has(source.key(block)))
+            && self.wants_piece(source, first..=last)
+        {
+            if !reader.uncached.swap(true, Relaxed) {
+                self.engine.uncache(source.entry.id);
+            }
+            let result = self.read_piece(source, buffer, offset..end);
+            let mut state = self.state.lock().unwrap();
+            state.pieces -= 1;
+            state.last_piece = Some(Instant::now());
+            drop(state);
+            self.for_fillers.notify_one();
+            return result;
+        }
+
         let mut copied = 0;
         for number in first..=last {
             let data = self.block(source, number, keep)?;
@@ -604,6 +677,54 @@ impl Fetcher {
             copied += part.len();
         }
         Ok(copied)
+    }
+
+    /// Whether to get only a piece of these blocks now. If so, they are completed later.
+    fn wants_piece(&self, source: &Arc<Source>, blocks: std::ops::RangeInclusive<u32>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let mut most = 0;
+        for block in blocks {
+            let key = source.key(block);
+            let is_this = |fill: &Fill| fill.block == block && fill.source.key(block) == key;
+            let known = state.fills.iter().rposition(is_this);
+            let known = known.and_then(|at| state.fills.remove(at));
+            let pieces = known.map_or(0, |fill| fill.pieces);
+            most = most.max(pieces);
+            state.fills.push_back(Fill {
+                source: source.clone(),
+                block,
+                pieces: pieces + 1,
+                last: Instant::now(),
+            });
+        }
+        state.fills.retain(Fill::is_wanted);
+        while state.fills.len() > MAX_FILLS {
+            state.fills.pop_front();
+        }
+        let wants = most < PIECES;
+        state.pieces += usize::from(wants);
+        if state.pieces > 1 {
+            state.last_parallel = Some(Instant::now());
+        }
+        wants
+    }
+
+    /// Gets only what a program asks for.
+    fn read_piece(
+        &self,
+        source: &Source,
+        buffer: &mut [u8],
+        range: std::ops::Range<u64>,
+    ) -> Result<usize, Failure> {
+        let start = range.start / SECTOR * SECTOR;
+        let length = (range.end - start) as usize;
+        let data = self.open(source)?.read_block(start, length)?;
+        if data.len() != length {
+            return Err(Failure::Changed);
+        }
+        let part = &data[(range.start - start) as usize..];
+        buffer[..part.len()].copy_from_slice(part);
+        Ok(part.len())
     }
 
     /// Makes sure that this is still the current version before anything cached is used. The NAS
@@ -993,6 +1114,44 @@ impl Fetcher {
         }
     }
 
+    /// Completes blocks that a program read pieces of, because it often comes back to them.
+    fn fill_blocks(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !self.stop.load(Relaxed) {
+            state.fills.retain(Fill::is_wanted);
+            if state.fills.is_empty() {
+                state = self.for_fillers.wait(state).unwrap();
+                continue;
+            }
+            let pausing = state.last_piece.is_none_or(|last| last.elapsed() > PAUSE);
+            let parallel = state
+                .last_parallel
+                .is_some_and(|last| last.elapsed() < PARALLEL_FOR);
+            let limit = match state.pieces {
+                0 if pausing => FILLERS,
+                // One of these at a time hardly slows down a program that waits for each piece.
+                0 | 1 if !parallel => 1,
+                _ => 0,
+            };
+            if state.filling >= limit {
+                state = self.for_fillers.wait_timeout(state, PAUSE).unwrap().0;
+                continue;
+            }
+            let Some(fill) = state.fills.pop_back() else {
+                continue;
+            };
+            state.filling += 1;
+            drop(state);
+            // It can have been waiting for a while.
+            if !self.has(fill.source.key(fill.block)) && self.check(&fill.source, None).is_ok() {
+                let _ = self.block(&fill.source, fill.block, true);
+            }
+            drop(fill);
+            state = self.state.lock().unwrap();
+            state.filling -= 1;
+        }
+    }
+
     /// Opens files that are probably next, and gets their first block.
     fn open_files(&self) {
         let mut state = self.state.lock().unwrap();
@@ -1044,6 +1203,10 @@ impl Fetcher {
 
     /// Writes blocks to the cache, a few at a time.
     fn store(&self, kept: &Receiver<(Key, Block)>) {
+        let forget_after = match self.cache {
+            Some(_) => FORGET_AFTER,
+            None => FORGET_AFTER_WITHOUT_CACHE,
+        };
         while !self.stop.load(Relaxed) {
             if let Ok(first) = kept.recv_timeout(Duration::from_millis(500)) {
                 let mut batch = vec![first];
@@ -1055,7 +1218,7 @@ impl Fetcher {
                 continue;
             }
             let mut state = self.state.lock().unwrap();
-            if state.last_use.is_some_and(|t| t.elapsed() > FORGET_AFTER) {
+            if state.last_use.is_some_and(|t| t.elapsed() > forget_after) {
                 state.forget(0);
                 state.memory.shrink_to_fit();
                 state.last_use = None;
@@ -1515,6 +1678,59 @@ mod tests {
         assert!(fixture.fetcher.unused_for() < FORGET_AFTER);
         fixture.wait_until("cached", || (0..3).all(|b| fixture.on_disk("b.jpg", b)));
         assert!((0..3).all(|block| !fixture.on_disk("a.jpg", block)));
+        fixture.finish();
+    }
+
+    #[test]
+    fn jumping_around_gets_small_pieces_and_completes_them_later() {
+        let fixture = Fixture::new("jump", -1, &[("db", 40 * BLOCK + 99)]);
+        let mut all = contents(0, 40 * BLOCK + 99);
+        let reader = fixture.open("db");
+        let read = |at: usize, length: usize| {
+            let mut buffer = vec![0; length];
+            let read = fixture.fetcher.read(&reader, &mut buffer, at as u64);
+            buffer.truncate(read.unwrap());
+            buffer
+        };
+        // Within a block, across two of them, and at the end.
+        let places = [
+            (30 * BLOCK + 5000, 4096),
+            (12 * BLOCK - 10, 20),
+            (20 * BLOCK + 1, PIECE),
+            (40 * BLOCK + 90, 4096),
+            (3 * BLOCK + 4096, 4096),
+        ];
+        for (at, length) in places {
+            assert!(
+                read(at, length) == all[at..all.len().min(at + length)],
+                "{at}"
+            );
+        }
+        for block in [30, 11, 12, 20, 40, 3] {
+            fixture.wait_until("completed", || fixture.has("db", block));
+        }
+        assert!(!fixture.has("db", 25));
+
+        // Nothing old comes back, whether that part was kept or not.
+        all = contents(77, all.len());
+        fs::write(fixture.share("db"), &all).unwrap();
+        for (at, length) in [(30 * BLOCK + 9000, 4096), (25 * BLOCK + 4096, 512)] {
+            assert!(
+                read(at, length) == all[at..at + length],
+                "{at} after an edit"
+            );
+        }
+
+        // Once closed, it doesn't stay in use for long.
+        reader.close();
+        let start = Instant::now();
+        fixture.wait_until("not in use", || {
+            let mut options = fs::OpenOptions::new();
+            let file = options.read(true).share_mode(0).open(fixture.share("db"));
+            file.is_ok()
+        });
+        assert!(start.elapsed() < FILL_FOR * 3);
+        assert_eq!(fixture.fetcher.state.lock().unwrap().pieces, 0);
         fixture.finish();
     }
 

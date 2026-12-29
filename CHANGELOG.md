@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Programs that jump around in a large file, such as databases, get small parts sooner. Before, every small part took a whole block of 256 KB.
+- Saving many small files is faster. The final date of a file is looked up after closing it, and whoever uses the file on this PC waits for that.
+- A file that is made elsewhere shows its full size right after it is finished. Some NASes only report that a file was made, so that could take 11 seconds.
+- Without a cache on disk, files stay in memory for 5 minutes instead of 20 seconds.
+
 ## 0.6.1
 
 - NearDisk also starts on a PC that doesn't have the Visual C++ runtime from Microsoft.

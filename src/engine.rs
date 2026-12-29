@@ -4,7 +4,7 @@
 //! share, and later re-read it slowly to catch changes the NAS did not report.
 
 use crate::{
-    index::{Action, Entry, Index, ROOT, now},
+    index::{Action, DIRECTORY, Entry, Index, Item, ROOT, now},
     nas::{Nas, Version, is_offline},
     watch::{Event, watch},
 };
@@ -40,6 +40,17 @@ const RESCAN_AFTER: i64 = 6 * 3600 * 1000;
 /// a reported change, a folder is read once more when that time has passed.
 const CONFIRM_AFTER: Duration = Duration::from_secs(11);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
+/// The NAS is asked about a changed file itself before its folder is read again, because that is
+/// quicker and never answered by Windows. In a large burst, only the first ones are.
+const MAX_ASKS: usize = 64;
+const ASKERS: usize = 2;
+const ASK_AFTER: Duration = Duration::from_millis(30);
+/// A NAS can report only that a file was made, and not that it was finished later. So it is asked
+/// again until nothing changes anymore, after this time at first and up to the longest one later.
+const ASK_AGAIN_AFTER: Duration = Duration::from_millis(300);
+const ASK_AT_LEAST_EVERY: Duration = Duration::from_secs(3);
+/// The NAS also reports what programs on this PC did, and the index knows about that already (ms).
+const OWN_LASTS: i64 = 2000;
 const MAX_NOTES: usize = 10_000;
 /// How long to remember which files programs on this PC changed (ms).
 const REMEMBER: i64 = 10_000;
@@ -48,7 +59,8 @@ const REMEMBER: i64 = 10_000;
 pub struct Note {
     /// Path on the drive, starting with a backslash.
     pub path: String,
-    pub action: Action,
+    /// `None` only has Windows forget what it remembers of the file.
+    pub action: Option<Action>,
     pub directory: bool,
 }
 
@@ -61,9 +73,24 @@ struct Soon {
     confirm: bool,
 }
 
+/// A file that the NAS reported a change of, as a folder and a name.
+type File = (i64, String);
+
+/// When to ask the NAS about a file.
+struct Ask {
+    due: Instant,
+    /// How long to wait after that if it is still changing.
+    wait: Duration,
+    /// What the last answer was.
+    seen: Option<Version>,
+}
+
 #[derive(Default)]
 struct Queue {
     soon: HashMap<i64, Soon>,
+    asks: HashMap<File, Ask>,
+    /// Files that the NAS is being asked about right now.
+    asking: HashSet<File>,
     /// Folders to read when there is nothing better to do.
     later: VecDeque<i64>,
     /// `later` holds folders that were read before, so there is no hurry.
@@ -154,7 +181,17 @@ pub struct Engine {
     verify_from: AtomicI64,
 }
 
+/// What asking the NAS about a file resulted in.
+enum Answer {
+    Is(Version),
+    /// A program on this PC changed something in the folder in the meantime.
+    Unsure,
+    /// There was nothing to ask.
+    Known,
+}
+
 enum Job {
+    Ask(File, Ask),
     Soon(i64, bool),
     Crawl(i64),
     Rescan(i64),
@@ -388,7 +425,19 @@ impl Engine {
         if let Ok(Some(path)) = self.index.path_of(entry.id) {
             self.note(Note {
                 path: format!("\\{path}"),
-                action: Action::Modified,
+                action: Some(Action::Modified),
+                directory: false,
+            });
+        }
+    }
+
+    /// Has Windows let go of its own copy of a file, such as the one a virus scanner leaves behind.
+    /// As long as there is one, WinFsp handles all reads of the file one by one.
+    pub fn uncache(&self, file: i64) {
+        if let Ok(Some(path)) = self.index.path_of(file) {
+            self.note(Note {
+                path: format!("\\{path}"),
+                action: None,
                 directory: false,
             });
         }
@@ -528,7 +577,7 @@ impl Engine {
             for change in changes {
                 self.note(Note {
                     path: format!("{prefix}{}", change.name),
-                    action: change.action,
+                    action: Some(change.action),
                     directory: change.directory,
                 });
             }
@@ -536,9 +585,109 @@ impl Engine {
         Ok(new_folders)
     }
 
+    /// Has the NAS asked about a file soon.
+    fn queue_ask(&self, folder: i64, name: &str) {
+        // Short names and streams are not files of their own.
+        if name.contains(['~', ':']) {
+            return;
+        }
+        let file = (folder, name.to_string());
+        let mut queue = self.queue.lock().unwrap();
+        if queue.asks.len() < MAX_ASKS && !queue.asks.contains_key(&file) {
+            let ask = Ask {
+                due: Instant::now() + ASK_AFTER,
+                wait: ASK_AGAIN_AFTER,
+                seen: None,
+            };
+            queue.asks.insert(file, ask);
+            drop(queue);
+            self.changed.notify_all();
+        }
+    }
+
+    fn ask_now(&self, file: File, ask: Ask) {
+        // If this fails, the listing that follows has the answer.
+        let again = match self.ask(file.0, &file.1) {
+            Ok(Answer::Is(version)) if ask.seen != Some(version) => Some(Some(version)),
+            Ok(Answer::Unsure) => Some(ask.seen),
+            _ => None,
+        };
+        let mut queue = self.queue.lock().unwrap();
+        queue.asking.remove(&file);
+        if let Some(seen) = again {
+            // Even if it was reported again in the meantime, once in a while is enough.
+            let ask = Ask {
+                due: Instant::now() + ask.wait,
+                wait: (ask.wait * 2).min(ASK_AT_LEAST_EVERY),
+                seen,
+            };
+            queue.asks.insert(file, ask);
+        }
+        drop(queue);
+        self.changed.notify_all();
+    }
+
+    /// Asks the NAS about one file. Only new and changed files are handled here.
+    fn ask(&self, folder: i64, name: &str) -> io::Result<Answer> {
+        self.reachable()?;
+        let known = self.index.child(folder, name).map_err(other)?;
+        let recently = now() - OWN_LASTS;
+        if known.is_some_and(|known| known.is_dir() || self.wrote_since(known.id, recently)) {
+            return Ok(Answer::Known);
+        }
+        let Some(path) = self.index.path_of(folder).map_err(other)? else {
+            return Ok(Answer::Known);
+        };
+        let path = if path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{path}\\{name}")
+        };
+        let clock = Instant::now();
+        let item = self.nas.item(&path, name)?;
+        // Nothing in this folder can change through the drive while this is held.
+        let own = self.own.lock().unwrap();
+        let changed = own.folders.get(&folder);
+        if changed.is_some_and(|(active, ended)| *active > 0 || *ended >= clock) {
+            return Ok(Answer::Unsure);
+        }
+        let action = match self.index.child(folder, name).map_err(other)? {
+            Some(known) => {
+                let same = Item {
+                    accessed: known.item.accessed,
+                    name: known.item.name.clone(),
+                    ..item.clone()
+                } == known.item;
+                if same || known.is_dir() || item.attrs & DIRECTORY != 0 {
+                    return Ok(Answer::Is(item.version()));
+                }
+                self.index.set_item(known.id, &item).map_err(other)?;
+                Action::Modified
+            }
+            None if item.attrs & DIRECTORY != 0 => return Ok(Answer::Known),
+            None => {
+                self.index.add(folder, &item).map_err(other)?;
+                Action::Added
+            }
+        };
+        drop(own);
+        self.note(Note {
+            path: format!("\\{path}"),
+            action: Some(action),
+            directory: false,
+        });
+        Ok(Answer::Is(item.version()))
+    }
+
     fn work(&self, number: usize) {
         while let Some(job) = self.next_job(number) {
-            let (Job::Soon(folder, _) | Job::Crawl(folder) | Job::Rescan(folder)) = job;
+            let folder = match job {
+                Job::Soon(folder, _) | Job::Crawl(folder) | Job::Rescan(folder) => folder,
+                Job::Ask(file, ask) => {
+                    self.ask_now(file, ask);
+                    continue;
+                }
+            };
             let failed = self.read_folder(folder).is_err();
             if matches!(job, Job::Soon(_, true)) {
                 self.read_soon(folder, CONFIRM_AFTER);
@@ -559,6 +708,21 @@ impl Engine {
             let mut sleep = Duration::from_secs(1);
             if self.online() {
                 let time = Instant::now();
+                let asks = queue
+                    .asks
+                    .iter()
+                    .filter(|(f, _)| !queue.asking.contains(*f));
+                if queue.asking.len() < ASKERS
+                    && let Some((file, ask)) = asks.min_by_key(|(_, ask)| ask.due)
+                {
+                    if ask.due <= time {
+                        let file = file.clone();
+                        let ask = queue.asks.remove(&file).unwrap();
+                        queue.asking.insert(file.clone());
+                        return Some(Job::Ask(file, ask));
+                    }
+                    sleep = sleep.min(ask.due.saturating_duration_since(time));
+                }
                 // The folder on screen now matters more than the ones opened before it.
                 let next = (number < CHECKERS)
                     .then(|| queue.ready(true, time).max_by_key(|(_, soon)| soon.due))
@@ -666,6 +830,9 @@ impl Engine {
             // Its size and date can still be the same, so the listing may not show it. The NAS
             // also reports what this PC changed, and there is no telling the difference.
             let _ = self.index.stamp(file.id);
+        }
+        if entry.listed != 0 {
+            self.queue_ask(folder, name);
         }
         // Changes come in bursts; read a folder once for many of them. One that was never read can
         // be on its way right now, without this change.
@@ -829,12 +996,66 @@ mod tests {
             engine
                 .take_notes()
                 .iter()
-                .any(|n| n.path == r"\a\new.txt" && n.action == Action::Added)
+                .any(|n| n.path == r"\a\new.txt" && n.action == Some(Action::Added))
         });
         fs::remove_dir_all(share.join(r"a\b")).unwrap();
         fixture.wait_until("removed folder", || engine.find(r"\a\b").is_err());
         assert_eq!(engine.index.totals().unwrap().files, 1);
         drop(engine);
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_reported_file_is_asked_about_by_itself() {
+        let fixture = Fixture::new("ask");
+        let engine = &fixture.engine;
+        let folder = engine.find("a").unwrap().id;
+        engine.read_folder(folder).unwrap();
+        let path = fixture.folder.join(r"share\a\new.txt");
+        let known = || engine.index.child(folder, "new.txt").unwrap();
+        let next = || match engine.next_job(CHECKERS) {
+            Some(Job::Ask(file, ask)) => engine.ask_now(file, ask),
+            _ => panic!("the file should come before its folder"),
+        };
+        let start = Instant::now();
+        fs::write(&path, "hello").unwrap();
+        engine.changed_on_nas(r"a\new.txt");
+        engine.changed_on_nas(r"a\new.txt");
+        assert_eq!(engine.queue.lock().unwrap().asks.len(), 1);
+        next();
+        assert!(start.elapsed() < Duration::from_millis(250));
+        let first = known().unwrap();
+        assert_eq!(first.item.size, 5);
+        // The NAS doesn't always report the rest, so it is asked again until nothing changes.
+        fs::write(&path, "hello again").unwrap();
+        engine.queue.lock().unwrap().soon.clear();
+        next();
+        assert!(start.elapsed() > ASK_AGAIN_AFTER);
+        next();
+        assert!(start.elapsed() > ASK_AGAIN_AFTER * 3);
+        assert!(engine.queue.lock().unwrap().asks.is_empty());
+        let second = known().unwrap();
+        assert_eq!((second.id, second.item.size), (first.id, 11));
+        let actions: Vec<_> = engine.take_notes().iter().map(|n| n.action).collect();
+        assert_eq!(actions, [Some(Action::Added), Some(Action::Modified)]);
+
+        // What this PC is changing is only known when that is done.
+        fs::write(&path, "changed here").unwrap();
+        let changing = engine.changing(&[folder]);
+        let ask = || engine.ask(folder, "new.txt").unwrap();
+        assert!(matches!(ask(), Answer::Unsure));
+        drop(changing);
+        engine.wrote(first.id);
+        assert!(matches!(ask(), Answer::Known));
+        assert_eq!(known().unwrap().item.size, 11);
+        engine.written.lock().unwrap().clear();
+        // Removed files and new folders are left to the listing.
+        fs::remove_file(&path).unwrap();
+        assert!(engine.ask(folder, "new.txt").is_err());
+        assert!(known().is_some());
+        fs::create_dir(path.with_file_name("folder")).unwrap();
+        let _ = engine.ask(folder, "folder");
+        assert!(engine.index.child(folder, "folder").unwrap().is_none());
         fixture.finish();
     }
 
