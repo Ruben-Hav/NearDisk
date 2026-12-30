@@ -1,7 +1,7 @@
 //! The background app: mounts the drive and keeps it up to date.
 //!
 //! `neardisk` runs it, `neardisk stop` stops a running copy. It starts `neardisk thumbnails`
-//! itself, see `thumbs.rs`.
+//! itself, see `helper.rs`.
 #![windows_subsystem = "windows"]
 
 use anyhow::Result;
@@ -12,12 +12,14 @@ use neardisk::{
     drive::Mount,
     engine::{Engine, join},
     fetch::Fetcher,
+    helper,
     index::Index,
     instance_name,
+    kept::Kept,
     nas::{Connection, Nas},
     status::{State, Status},
     stop_name,
-    thumbs::{self, Thumbnails},
+    thumbs::Thumbnails,
     tray::{Tray, View},
     win,
     write::Writer,
@@ -33,7 +35,7 @@ use std::{
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("stop") => stop(),
-        Some(thumbs::HELPER) => thumbs::help(),
+        Some(helper::HELPER) => helper::help(),
         _ => {
             if let Err(error) = run() {
                 log(&format!("stopped: {error:#}"));
@@ -91,7 +93,7 @@ impl Running {
         let index = Index::open(&folder.join("index.db"), &config.share)?;
         let limit = u64::from(config.cache) << 30;
         // Without the cache, the drive still works.
-        let cache = Cache::open(folder, limit, &index)
+        let cache = Cache::open(folder.clone(), limit, &index)
             .inspect_err(|error| log(&format!("open the cache: {error:#}")))
             .ok()
             .filter(|_| limit > 0);
@@ -117,16 +119,16 @@ impl Running {
         threads.extend(writer.start());
         let mut thumbnails = None;
         if config.thumbnails {
-            match Thumbnails::start(engine.clone(), fetcher.clone(), config.letter) {
+            let (engine, fetcher) = (engine.clone(), fetcher.clone());
+            match Thumbnails::start(engine, fetcher, &folder, config.letter) {
                 Ok((running, more)) => {
                     thumbnails = Some(running);
                     threads.extend(more);
                 }
-                Err(error) => log(&format!("prepare thumbnails: {error}")),
+                Err(error) => log(&format!("prepare thumbnails: {error:#}")),
             }
         } else {
-            // Turning it off and on again does everything once more.
-            let _ = engine.index.forget_thumbnails();
+            Kept::remove(&folder);
         }
         Ok(Self {
             config,
@@ -213,6 +215,7 @@ impl Running {
             cached: self.fetcher.cached(),
             incomplete: self.writer.incomplete(),
             thumbnails: self.thumbnails.as_ref().map_or(0, |t| t.left()),
+            kept: self.thumbnails.as_ref().map_or(0, |t| t.size()),
             total_space,
             free_space,
             needs_sign_in: matches!(

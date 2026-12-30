@@ -15,7 +15,7 @@ pub struct Config {
     pub label: String,
     /// How much file contents to keep on this PC, in GB. 0 keeps nothing.
     pub cache: u32,
-    /// Has Windows make thumbnails for the whole drive in the background.
+    /// Makes thumbnails for the whole drive in the background, and keeps them on this PC.
     pub thumbnails: bool,
     /// Renames and deletes files over a connection of its own instead of through Windows.
     pub direct: bool,

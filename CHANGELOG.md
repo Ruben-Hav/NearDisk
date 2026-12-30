@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- NearDisk can keep all thumbnails on this PC, instead of only preparing them for Windows. Windows throws its own away now and then, and gets them back when you open a folder, without reading the photos and videos again. After updating, they are all made once more.
 - Thumbnails of new pictures show up faster. NearDisk now gets the next pictures early in the order that you look at them, such as by date, and all kinds of pictures together. Before, it only went by name and by one kind at a time.
 
 ## 0.8.0

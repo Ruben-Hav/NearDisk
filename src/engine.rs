@@ -15,6 +15,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
+        mpsc::SyncSender,
     },
     thread,
     time::{Duration, Instant},
@@ -179,6 +180,8 @@ pub struct Engine {
     last_use: AtomicI64,
     /// Folders read before this moment may have missed changes.
     verify_from: AtomicI64,
+    /// Who wants to know which folders programs look at.
+    looked_at: Mutex<Option<SyncSender<i64>>>,
 }
 
 /// What asking the NAS about a file resulted in.
@@ -213,6 +216,7 @@ impl Engine {
             stop: AtomicBool::new(false),
             last_use: AtomicI64::new(0),
             verify_from: AtomicI64::new(now()),
+            looked_at: Mutex::default(),
         })
     }
 
@@ -365,6 +369,20 @@ impl Engine {
     /// Called when a folder is opened: answer from the index now, and check it in the background.
     pub fn visit(&self, folder: &Entry) -> io::Result<()> {
         self.used();
+        let result = self.list(folder);
+        if let Some(looked_at) = &*self.looked_at.lock().unwrap() {
+            // Nobody waits for this, so when there are too many, some can be missed.
+            let _ = looked_at.try_send(folder.id);
+        }
+        result
+    }
+
+    /// Passes on every folder that a program looks at from now on.
+    pub fn tell_about_folders(&self, looked_at: SyncSender<i64>) {
+        *self.looked_at.lock().unwrap() = Some(looked_at);
+    }
+
+    fn list(&self, folder: &Entry) -> io::Result<()> {
         // The caller's copy may be from before the folder was read.
         if folder.listed == 0 && self.entry(folder.id)?.listed == 0 {
             return self.read_folder(folder.id);

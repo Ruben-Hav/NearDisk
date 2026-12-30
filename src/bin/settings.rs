@@ -342,12 +342,13 @@ impl App {
             .inner
         });
         ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.form.thumbnails,
-                "Prepare thumbnails in the background",
-            );
-            if self.form.thumbnails && self.status.thumbnails > 0 {
-                ui.weak(format!("{} left", grouped(self.status.thumbnails)));
+            ui.checkbox(&mut self.form.thumbnails, "Keep all thumbnails on this PC");
+            if self.form.thumbnails && self.status.kept > 0 {
+                let mut state = size(self.status.kept);
+                if self.status.thumbnails > 0 {
+                    state += &format!(", {} left", grouped(self.status.thumbnails));
+                }
+                ui.weak(state);
             }
         });
         ui.label(

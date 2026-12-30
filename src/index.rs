@@ -155,8 +155,7 @@ impl Index {
             .optional()?;
         if known.as_deref() != Some(&key) {
             db.execute_batch(
-                "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS blocks;
-                 DROP TABLE IF EXISTS thumbs; DELETE FROM meta;",
+                "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS blocks; DELETE FROM meta;",
             )?;
         }
         db.execute_batch(
@@ -173,9 +172,10 @@ impl Index {
                segment INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
                checksum INTEGER NOT NULL, PRIMARY KEY(file, block)) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS blocks_segment ON blocks(segment);
-             CREATE TABLE IF NOT EXISTS thumbs(file INTEGER PRIMARY KEY, tag INTEGER NOT NULL);",
+             DROP TABLE IF EXISTS thumbs;",
         )?;
         db.execute("INSERT OR REPLACE INTO meta VALUES('index',?1)", [key])?;
+        db.execute("INSERT OR IGNORE INTO meta VALUES('born',?1)", [now()])?;
         Ok(Self {
             path: path.into(),
             writer: Mutex::new(db),
@@ -281,45 +281,30 @@ impl Index {
         })
     }
 
-    /// Files whose current version has no thumbnail yet: when they were written, and their id.
-    pub fn without_thumbnail(
-        &self,
-        wanted: impl Fn(&Entry) -> bool,
-        tag: impl Fn(&Entry) -> i64,
-    ) -> Result<Vec<(u64, i64)>> {
+    /// When this index was started, to know if the numbers of its files still mean the same.
+    pub fn born(&self) -> Result<i64> {
+        self.read(|db| {
+            let query = "SELECT CAST(value AS INTEGER) FROM meta WHERE key='born'";
+            db.query_row(query, [], |r| r.get(0))
+        })
+    }
+
+    /// The files that are wanted and not empty: when they were written, and their id.
+    pub fn files(&self, is_wanted: impl Fn(&Entry) -> bool) -> Result<Vec<(u64, i64)>> {
         self.read(|db| {
             let mut query = db.prepare_cached(&format!(
-                "SELECT {COLUMNS},tag FROM entries LEFT JOIN thumbs ON file=id
-                 WHERE NOT attrs & 16 AND size>0"
+                "SELECT {COLUMNS} FROM entries WHERE NOT attrs & 16 AND size>0"
             ))?;
             let mut rows = query.query([])?;
             let mut found = Vec::new();
             while let Some(row) = rows.next()? {
                 let entry = entry(row)?;
-                let known: Option<i64> = row.get("tag")?;
-                if wanted(&entry) && known != Some(tag(&entry)) {
+                if is_wanted(&entry) {
                     found.push((entry.item.written, entry.id));
                 }
             }
             Ok(found)
         })
-    }
-
-    /// Remembers that Windows was asked for a thumbnail of this version.
-    pub fn set_thumbnail(&self, file: i64, tag: i64) -> Result<()> {
-        let db = self.writer.lock().unwrap();
-        db.prepare_cached("INSERT OR REPLACE INTO thumbs VALUES(?1,?2)")?
-            .execute([file, tag])?;
-        Ok(())
-    }
-
-    /// Starts over with thumbnails.
-    pub fn forget_thumbnails(&self) -> Result<()> {
-        self.writer
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM thumbs", [])?;
-        Ok(())
     }
 
     /// Folders last read before `before`, oldest first. Links are only read when visited.
@@ -827,35 +812,18 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_are_made_once_for_every_version() {
-        let (folder, index) = index("thumbs");
-        let mut picture = item("a.jpg", 0, 5);
+    fn finds_files_that_are_wanted() {
+        let (folder, index) = index("wanted");
         let items = vec![
-            picture.clone(),
+            item("a.jpg", 0, 5),
             item("b.jpg", 0, 0),
             item("c.jpg", DIRECTORY, 0),
             item("d.txt", 0, 5),
         ];
-        index.apply_listing(ROOT, items.clone(), 1).unwrap();
+        index.apply_listing(ROOT, items, 1).unwrap();
         let id = index.child(ROOT, "a.jpg").unwrap().unwrap().id;
-        let tag = |entry: &Entry| entry.item.written as i64;
-        let left = || {
-            index
-                .without_thumbnail(|e| e.item.name.ends_with("jpg"), tag)
-                .unwrap()
-        };
-        assert_eq!(left(), [(1, id)]);
-        index.set_thumbnail(id, 1).unwrap();
-        assert!(left().is_empty());
-
-        picture.written = 2;
-        let mut items = items;
-        items[0] = picture;
-        index.apply_listing(ROOT, items, 2).unwrap();
-        assert_eq!(left(), [(2, id)]);
-        index.set_thumbnail(id, 2).unwrap();
-        index.forget_thumbnails().unwrap();
-        assert_eq!(left(), [(2, id)]);
+        let found = index.files(|entry| entry.item.name.ends_with("jpg"));
+        assert_eq!(found.unwrap(), [(1, id)]);
         drop(index);
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -863,14 +831,18 @@ mod tests {
     #[test]
     fn another_share_starts_with_an_empty_index() {
         let (folder, index) = index("share");
+        let born = index.born().unwrap();
         index.apply_listing(ROOT, vec![item("a", 0, 1)], 1).unwrap();
         drop(index);
         let path = folder.join("index.db");
         let same = Index::open(&path, r"\\NAS\Share").unwrap();
         assert_eq!(same.totals().unwrap().files, 1);
+        assert_eq!(same.born().unwrap(), born);
+        std::thread::sleep(Duration::from_millis(5));
         drop(same);
         let other = Index::open(&path, r"\\nas\other").unwrap();
         assert_eq!(other.totals().unwrap(), Totals::default());
+        assert_ne!(other.born().unwrap(), born);
         assert_eq!(other.folders_older_than(1, 10).unwrap(), [(ROOT, 0)]);
         drop(other);
         std::fs::remove_dir_all(folder).unwrap();

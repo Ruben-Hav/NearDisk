@@ -22,7 +22,7 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const BLOCK: usize = 256 * 1024;
 const SEGMENT: u64 = 64 << 20;
 /// Always leave this much of the disk to other programs.
-const KEEP_FREE: u64 = 10 << 30;
+pub const KEEP_FREE: u64 = 10 << 30;
 
 /// One block of one version of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -151,7 +151,7 @@ impl<T> Listing<T> {
 }
 
 /// Makes "2" come before "10", like Explorer does.
-fn natural(name: &str) -> String {
+pub fn natural(name: &str) -> String {
     let mut key = String::with_capacity(name.len() + 8);
     let mut rest = name;
     while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {

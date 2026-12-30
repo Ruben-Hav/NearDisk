@@ -67,6 +67,8 @@ const PASSED: usize = 4;
 const CHECK_FILES: usize = 32;
 /// After how many files to do that again.
 const CHECK_AGAIN: usize = 4;
+/// How many folders to remember whose thumbnails Windows got back.
+const SHOWN: usize = 16;
 /// How many files can be read at once to prepare thumbnails.
 pub const HELPERS: usize = 2;
 /// Files read shortly after each other belong together.
@@ -364,7 +366,8 @@ struct Plan {
 }
 
 impl Stream {
-    fn plan(&mut self) -> Option<Plan> {
+    /// Everything except the files in `skip`.
+    fn plan(&mut self, skip: &HashSet<i64>) -> Option<Plan> {
         let listing = self.listing.clone()?;
         let recent = &*self.recent.make_contiguous();
         self.course = listing.course(recent, self.course)?;
@@ -389,7 +392,7 @@ impl Stream {
             let Some((kind, size)) = listing.about(file) else {
                 continue;
             };
-            if self.opened.contains(&file) || !wanted(kind) {
+            if self.opened.contains(&file) || skip.contains(&file) || !wanted(kind) {
                 continue;
             }
             files += 1;
@@ -405,10 +408,22 @@ impl Stream {
         if self.count >= self.next_checks {
             self.next_checks = self.count + CHECK_AGAIN;
             let onwards = listing.onwards(recent, self.course, true).skip(1);
-            let is_wanted = |file: &i64| listing.about(*file).is_some_and(|(kind, _)| wanted(kind));
+            let is_wanted = |file: &i64| {
+                !skip.contains(file) && listing.about(*file).is_some_and(|(kind, _)| wanted(kind))
+            };
             near.extend(onwards.filter(is_wanted).take(CHECK_FILES));
         }
         Some(Plan { next, near, jumped })
+    }
+
+    /// The next of these files, except those that are open already.
+    fn onwards(&mut self, files: &HashSet<i64>) -> VecDeque<i64> {
+        let Some(listing) = &self.listing else {
+            return VecDeque::new();
+        };
+        let onwards = listing.onwards(self.recent.make_contiguous(), self.course, false);
+        let next = onwards.filter(|file| files.contains(file) && !self.opened.contains(file));
+        next.take(EARLY_FILES).collect()
     }
 }
 
@@ -432,6 +447,23 @@ impl Fill {
     /// A file should not stay open on the NAS for long after a program closed it.
     fn is_wanted(&self) -> bool {
         !self.source.closed.load(Relaxed) || self.last.elapsed() < FILL_FOR
+    }
+}
+
+/// A folder whose thumbnails Windows got back, so programs that show them don't need the files.
+struct Shown {
+    folder: i64,
+    files: Arc<HashSet<i64>>,
+    /// What a program probably looks at next.
+    wanted: VecDeque<i64>,
+    /// When Windows had all of them.
+    done: Option<Instant>,
+}
+
+impl Shown {
+    /// Whether programs can still be waiting for thumbnails here.
+    fn is_busy(&self) -> bool {
+        self.done.is_none_or(|done| done.elapsed() < TOGETHER)
     }
 }
 
@@ -463,6 +495,8 @@ struct State {
     streams: HashMap<i64, Stream>,
     /// Folders to look ahead in.
     plans: VecDeque<i64>,
+    /// The last folders whose thumbnails Windows got back.
+    shown: VecDeque<Shown>,
     /// Goes up when plans have to be forgotten.
     forgotten: u64,
     /// When files that nobody opened yet were checked.
@@ -545,6 +579,43 @@ impl Fetcher {
     /// drive, and doesn't push anything out of the cache.
     pub fn set_quiet(&self, helper: usize, file: Option<i64>) {
         self.quiet[helper].store(file.unwrap_or(0), Relaxed);
+    }
+
+    /// Windows is getting the thumbnails of these files, so they don't have to be read early.
+    pub fn show(&self, folder: i64, files: HashSet<i64>) {
+        let mut state = self.state.lock().unwrap();
+        state.shown.retain(|shown| shown.folder != folder);
+        if state.shown.len() >= SHOWN {
+            state.shown.pop_front();
+        }
+        state.shown.push_back(Shown {
+            folder,
+            files: Arc::new(files),
+            wanted: VecDeque::new(),
+            done: None,
+        });
+    }
+
+    /// Which of those files a program probably looks at next. Gives another one every time.
+    pub fn wanted(&self, folder: i64) -> Option<i64> {
+        let mut state = self.state.lock().unwrap();
+        let shown = state.shown.iter_mut().find(|s| s.folder == folder)?;
+        shown.wanted.pop_front()
+    }
+
+    /// Whether a program going through this folder has opened the file.
+    pub fn was_opened(&self, folder: i64, file: i64) -> bool {
+        let state = self.state.lock().unwrap();
+        let stream = state.streams.get(&folder);
+        stream.is_some_and(|stream| stream.opened.contains(&file))
+    }
+
+    /// Windows has all of them now.
+    pub fn shown(&self, folder: i64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(shown) = state.shown.iter_mut().find(|s| s.folder == folder) {
+            shown.done = Some(Instant::now());
+        }
     }
 
     fn is_quiet(&self, file: i64) -> bool {
@@ -972,7 +1043,8 @@ impl Fetcher {
         let name = source.path.rfind('\\').map_or(0, |at| at + 1);
         source.path[..name].clone_into(&mut stream.prefix);
         stream.kinds.entry(Kind::of(&source.entry)).or_default();
-        if stream.count < WALK || state.plans.contains(&folder) {
+        let is_ready = stream.count >= WALK;
+        if !is_ready || state.plans.contains(&folder) {
             return;
         }
         state.plans.push_back(folder);
@@ -1010,12 +1082,21 @@ impl Fetcher {
                     stream.listing = Some(listing);
                 }
             }
-            let Some(stream) = state.streams.get_mut(&folder) else {
+            let State { streams, shown, .. } = &mut *state;
+            let Some(stream) = streams.get_mut(&folder) else {
                 continue;
             };
-            let Some(Plan { next, near, jumped }) = stream.plan() else {
+            // A program that opens files whose thumbnail Windows has, wants more than that. But not
+            // if it was just faster than Windows.
+            let shown = shown.iter_mut().find(|shown| shown.folder == folder);
+            let shown = shown.filter(|s| s.is_busy() || !s.files.contains(&newest));
+            let skip = shown.as_ref().map(|shown| shown.files.clone());
+            let Some(Plan { next, near, jumped }) = stream.plan(&skip.unwrap_or_default()) else {
                 continue;
             };
+            if let Some(shown) = shown {
+                shown.wanted = stream.onwards(&shown.files);
+            }
             let (prefix, kinds) = (stream.prefix.clone(), stream.kinds.clone());
             let forgotten = state.forgotten;
             if jumped {
@@ -1832,6 +1913,43 @@ mod tests {
         for (i, name) in names.iter().enumerate() {
             assert!(fixture.read(name, 0, 3000) == contents(i as u64, 3000));
         }
+        fixture.finish();
+    }
+
+    #[test]
+    fn passes_over_files_that_windows_can_already_show() {
+        let names: Vec<String> = (100..160).map(|i| format!("photos\\{i}.jpg")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), 3000)).collect();
+        let fixture = Fixture::new("shown", TRUST, &files);
+        let id = |name: &String| fixture.engine.find(name).unwrap().id;
+        let folder = fixture.engine.find("photos").unwrap().id;
+        // Windows gets all but every tenth.
+        let is_new = |at: usize| at.is_multiple_of(10);
+        let old = (0..60).filter(|&at| !is_new(at)).map(|at| id(&names[at]));
+        fixture.fetcher.show(folder, old.collect());
+        // A program that is faster than that decides which ones are next.
+        for name in &names[41..45] {
+            fixture.read(name, 0, 3000);
+        }
+        fixture.wait_until("what is next", || {
+            let mut next = std::iter::from_fn(|| fixture.fetcher.wanted(folder));
+            next.any(|file| file == id(&names[46]))
+        });
+        assert!(!fixture.has(&names[46], 0));
+
+        fixture.fetcher.shown(folder);
+        fixture.read(&names[10], 0, 3000);
+        fixture.wait_until("the next new ones", || {
+            fixture.has(&names[20], 0) && fixture.has(&names[30], 0)
+        });
+        assert!((11..20).all(|at| !fixture.has(&names[at], 0)));
+
+        // Someone who opens the others later wants to see all of them.
+        thread::sleep(TOGETHER);
+        for name in &names[11..14] {
+            fixture.read(name, 0, 3000);
+        }
+        fixture.wait_until("the ones after that", || fixture.has(&names[14], 0));
         fixture.finish();
     }
 

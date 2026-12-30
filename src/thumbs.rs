@@ -1,56 +1,52 @@
-//! Has Windows make thumbnails before anyone needs them.
+//! Has Windows make thumbnails before anyone needs them, and keeps a copy of each one.
 //!
-//! Windows keeps every thumbnail it made, so a folder that was prepared shows them right away.
-//! Separate helper processes do the asking, without administrator rights: all kinds of codecs
-//! read these files, and a broken file should not be able to harm the drive.
+//! Windows keeps every thumbnail as well, so a folder that was prepared shows them right away.
+//! But it also throws them away now and then. When a folder is opened, it gets back what it lost,
+//! which is much less work than reading the files from the NAS again.
 
 use crate::{
-    cache::tag,
+    cache::{KEEP_FREE, tag},
     engine::Engine,
     fetch::{Fetcher, HELPERS},
-    index::Entry,
-    win::{self, Handle},
+    helper::{Answer, Helper, Original},
+    index::{Entry, ROOT, now},
+    kept::{Kept, place},
+    nas::space,
+    order::natural,
 };
 use std::{
-    collections::VecDeque,
-    ffi::c_void,
-    fs::File,
-    io::{self, BufRead, BufReader, Write},
+    cmp::Reverse,
+    collections::{HashMap, HashSet, VecDeque},
+    iter,
     path::{Path, PathBuf},
-    ptr,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{Receiver, RecvTimeoutError, channel},
+        mpsc::{Receiver, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::{
-    Win32::{
-        System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
-            Diagnostics::Debug::{
-                SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
-            },
-            Threading::TerminateProcess,
-        },
-        UI::Shell::SHCreateItemFromParsingName,
-    },
-    core::{GUID, HRESULT},
-};
 
-/// The argument that starts a helper.
-pub const HELPER: &str = "thumbnails";
 /// Nobody may have read from the drive for this long.
 const UNUSED: Duration = Duration::from_secs(10);
-/// Windows gets this long for one file.
+/// Windows gets this long to make one, and to take a finished one.
 const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE_TO_GIVE: Duration = Duration::from_secs(5);
 /// Look for new files this often.
 const AGAIN: Duration = Duration::from_secs(300);
+/// Forget files that are gone this often.
+const CLEAN: Duration = Duration::from_secs(24 * 3600);
 const BATCH: usize = 500;
-/// Windows scales this one down for all smaller sizes.
-const SIZE: u32 = 256;
+/// How many thumbnails to give back at once.
+const GIVERS: usize = 3;
+/// How often to replace a helper that has nothing to give. Windows can start a new cache, and an
+/// old helper doesn't notice that.
+const REPLACE: Duration = Duration::from_secs(3600);
+/// When a folder is opened again within this time, Windows still has what it got.
+const REMEMBER: Duration = Duration::from_secs(300);
+/// A program that goes through all folders doesn't look at them, so only the last ones count.
+const FOLDERS: usize = 16;
 const KINDS: [&str; 28] = [
     "jpg", "jpeg", "jfif", "png", "heic", "heif", "webp", "avif", "gif", "bmp", "tif", "tiff",
     "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "mp4", "m4v", "mov", "mkv", "avi",
@@ -66,46 +62,91 @@ fn has_thumbnail(entry: &Entry) -> bool {
 struct Queue {
     files: VecDeque<i64>,
     refill: Option<Instant>,
+    cleaned: Option<Instant>,
+}
+
+/// The files in a folder whose thumbnail Windows may have lost.
+struct ToGive {
+    folder: i64,
+    left: HashSet<i64>,
+    /// Can have files that are not left anymore.
+    order: VecDeque<i64>,
+    /// What a program opened before its turn. Windows is probably making those itself, and giving
+    /// them would have to wait for that.
+    late: VecDeque<i64>,
+}
+
+/// Explorer usually shows a folder by name, or with the newest files first. Nobody knows which one
+/// it is, so this goes through both at the same time.
+fn both_orders(files: &mut [Entry]) -> VecDeque<i64> {
+    files.sort_by_cached_key(|entry| natural(&entry.item.name));
+    let by_name: Vec<i64> = files.iter().map(|entry| entry.id).collect();
+    files.sort_by_key(|entry| Reverse(entry.item.written));
+    let newest = files.iter().map(|entry| entry.id);
+    let both = by_name.into_iter().zip(newest);
+    both.flat_map(|(a, b)| [a, b]).collect()
 }
 
 pub struct Thumbnails {
     engine: Arc<Engine>,
     fetcher: Arc<Fetcher>,
+    kept: Kept,
+    folder: PathBuf,
     letter: char,
     program: PathBuf,
     queue: Mutex<Queue>,
     left: AtomicU64,
+    /// Folders that are being looked at. The last one that was opened comes first.
+    to_give: Mutex<VecDeque<ToGive>>,
+    for_givers: Condvar,
     stop: AtomicBool,
 }
 
 impl Thumbnails {
+    /// `folder` is where the thumbnails are kept.
     pub fn start(
         engine: Arc<Engine>,
         fetcher: Arc<Fetcher>,
+        folder: &Path,
         letter: char,
-    ) -> io::Result<(Arc<Self>, Vec<thread::JoinHandle<()>>)> {
+    ) -> anyhow::Result<(Arc<Self>, Vec<thread::JoinHandle<()>>)> {
         let program = std::env::current_exe()?;
         // Find out now if this can't work here.
         drop(Helper::start(&program)?);
+        let kept = Kept::open(folder, engine.index.born()?)?;
         let this = Arc::new(Self {
             engine,
             fetcher,
+            kept,
+            folder: folder.into(),
             letter,
             program,
             queue: Mutex::default(),
             left: AtomicU64::new(0),
+            to_give: Mutex::default(),
+            for_givers: Condvar::new(),
             stop: AtomicBool::new(false),
         });
-        let threads = (0..HELPERS).map(|number| {
+        let (send, opened) = sync_channel(FOLDERS);
+        this.engine.tell_about_folders(send);
+        let mut threads = Vec::new();
+        for number in 0..HELPERS {
             let this = this.clone();
-            thread::spawn(move || this.work(number))
-        });
-        let threads = threads.collect();
+            threads.push(thread::spawn(move || this.make(number)));
+        }
+        for _ in 0..GIVERS {
+            let this = this.clone();
+            threads.push(thread::spawn(move || this.give()));
+        }
+        let watching = this.clone();
+        threads.push(thread::spawn(move || watching.watch(&opened)));
         Ok((this, threads))
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
+        drop(self.to_give.lock().unwrap());
+        self.for_givers.notify_all();
     }
 
     /// How many files still have to be done.
@@ -113,18 +154,34 @@ impl Thumbnails {
         self.left.load(Relaxed)
     }
 
-    fn work(&self, number: usize) {
+    /// What the thumbnails take on the disk.
+    pub fn size(&self) -> u64 {
+        self.kept.size()
+    }
+
+    fn path(&self, entry: &Entry) -> Option<String> {
+        self.engine.index.path_of(entry.id).ok().flatten()
+    }
+
+    fn make(&self, number: usize) {
         let mut helper = None;
         while !self.stop.load(Relaxed) {
-            let may_work = self.engine.online() && self.fetcher.unused_for() >= UNUSED;
+            let may_work = self.engine.online()
+                && self.fetcher.unused_for() >= UNUSED
+                && self.to_give.lock().unwrap().is_empty();
             let Some(entry) = may_work.then(|| self.next()).flatten() else {
                 helper = None;
                 thread::sleep(Duration::from_millis(500));
                 continue;
             };
-            let Ok(Some(path)) = self.engine.index.path_of(entry.id) else {
+            let Some(path) = self.path(&entry) else {
                 continue;
             };
+            let (version, place) = (tag(&entry), place(&path, entry.item.version()));
+            if matches!(self.kept.take_over(entry.id, version, place), Ok(true)) {
+                self.done();
+                continue;
+            }
             if helper.is_none() {
                 helper = Helper::start(&self.program).ok();
             }
@@ -134,29 +191,50 @@ impl Thumbnails {
             };
             self.fetcher.set_quiet(number, Some(entry.id));
             let path = format!("{}:\\{path}", self.letter);
-            let answer = running.ask(&path, PATIENCE, &self.stop);
+            let answer = running.make(&path, PATIENCE, &self.stop);
             self.fetcher.set_quiet(number, None);
-            match answer {
+            let picture = match answer {
                 Answer::Stopped => break,
-                Answer::Lost => helper = None,
-                Answer::Made | Answer::Impossible => {}
-            }
+                Answer::Made(picture) => Some(picture),
+                Answer::Lost => {
+                    helper = None;
+                    None
+                }
+                _ => None,
+            };
             // Something that Windows can't show or that breaks the helper is not tried again
-            // until the file changes. A connection that was lost says nothing about the file.
-            if self.engine.online() {
-                let _ = self.engine.index.set_thumbnail(entry.id, tag(&entry));
-                let _ = self
-                    .left
-                    .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1));
+            // until the file changes. A connection that was lost says nothing about the file,
+            // and neither does one that changed in the meantime.
+            let current = self.engine.index.by_id(entry.id).ok().flatten();
+            let is_same = current.is_some_and(|current| tag(&current) == version);
+            if is_same && (picture.is_some() || self.engine.online()) {
+                let _ = self.kept.put(entry.id, version, place, picture.as_deref());
+                self.done();
             }
         }
+    }
+
+    fn done(&self) {
+        let _ = self
+            .left
+            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1));
     }
 
     /// The next file without a thumbnail. The newest ones come first.
     fn next(&self) -> Option<Entry> {
         let mut queue = self.queue.lock().unwrap();
         if queue.files.is_empty() && queue.refill.is_none_or(|at| at <= Instant::now()) {
-            let found = self.engine.index.without_thumbnail(has_thumbnail, tag);
+            let has_room = space(&self.folder).is_ok_and(|(_, free)| free > KEEP_FREE);
+            let done = self.kept.done().ok().filter(|_| has_room);
+            let found = done.and_then(|done| {
+                let is_wanted = |entry: &Entry| {
+                    has_thumbnail(entry) && done.get(&entry.id) != Some(&tag(entry))
+                };
+                self.engine.index.files(is_wanted).ok()
+            });
+            if found.as_ref().is_some_and(Vec::is_empty) {
+                self.clean(&mut queue);
+            }
             let mut found = found.unwrap_or_default();
             found.sort_unstable_by(|a, b| b.cmp(a));
             self.left.store(found.len() as u64, Relaxed);
@@ -170,174 +248,139 @@ impl Thumbnails {
         }
         None
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
-    /// Windows has it now.
-    Made,
-    /// There is no thumbnail for this file.
-    Impossible,
-    /// The helper crashed or hung.
-    Lost,
-    Stopped,
-}
+    fn clean(&self, queue: &mut Queue) {
+        // Without the first folder, there is nothing to count yet.
+        let root = self.engine.index.by_id(ROOT).ok().flatten();
+        let has_started = root.is_some_and(|root| root.listed > 0);
+        let is_complete = self.engine.index.totals().is_ok_and(|t| t.unlisted == 0);
+        if has_started && is_complete && queue.cleaned.is_none_or(|at| at.elapsed() > CLEAN) {
+            queue.cleaned = Some(Instant::now());
+            // If it can't be read, that says nothing about the file.
+            let exists = |id| !matches!(self.engine.index.by_id(id), Ok(None));
+            let _ = self.kept.clean(exists);
+        }
+    }
 
-/// A process that asks Windows for one thumbnail at a time.
-pub struct Helper {
-    process: Handle,
-    input: File,
-    answers: Receiver<bool>,
-}
+    /// Lines up the thumbnails of every folder that is opened.
+    fn watch(&self, opened: &Receiver<i64>) {
+        let mut seen: HashMap<i64, i64> = HashMap::new();
+        while !self.stop.load(Relaxed) {
+            let Ok(folder) = opened.recv_timeout(Duration::from_millis(500)) else {
+                continue;
+            };
+            let time = now();
+            seen.retain(|_, at| time - *at < REMEMBER.as_millis() as i64);
+            if seen.insert(folder, time).is_some() {
+                continue;
+            }
+            let mut files = Vec::new();
+            let _ = self.engine.index.children(folder, None, |entry| {
+                if !entry.is_dir() && has_thumbnail(&entry) {
+                    files.push(entry);
+                }
+                true
+            });
+            files.retain(|entry| self.is_kept(entry));
+            if files.is_empty() {
+                continue;
+            }
+            let left: HashSet<i64> = files.iter().map(|entry| entry.id).collect();
+            self.fetcher.show(folder, left.clone());
+            let order = both_orders(&mut files);
+            let mut to_give = self.to_give.lock().unwrap();
+            to_give.retain(|other| other.folder != folder);
+            to_give.push_front(ToGive {
+                folder,
+                left,
+                order,
+                late: VecDeque::new(),
+            });
+            drop(to_give);
+            self.for_givers.notify_all();
+        }
+    }
 
-impl Helper {
-    pub fn start(program: &Path) -> io::Result<Self> {
-        let (process, input, output) = win::start_limited(program, HELPER)?;
-        let (send, answers) = channel();
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if send.send(line == "made").is_err() {
-                    break;
+    fn is_kept(&self, entry: &Entry) -> bool {
+        let version = tag(entry);
+        self.kept.has(entry.id, version) || {
+            // After a new index, it may not know yet which file this belongs to.
+            let place = self
+                .path(entry)
+                .map(|path| place(&path, entry.item.version()));
+            let taken = place.map(|place| self.kept.take_over(entry.id, version, place));
+            matches!(taken, Some(Ok(true))) && self.kept.has(entry.id, version)
+        }
+    }
+
+    /// The next file to give a thumbnail of.
+    fn next_to_give(&self, to_give: &mut VecDeque<ToGive>) -> Option<i64> {
+        while let Some(ToGive {
+            folder,
+            left,
+            order,
+            late,
+        }) = to_give.front_mut()
+        {
+            let mut wanted = iter::from_fn(|| self.fetcher.wanted(*folder));
+            let next = wanted.find(|file| left.contains(file));
+            let next = next.or_else(|| {
+                while let Some(file) = order.pop_front() {
+                    if self.fetcher.was_opened(*folder, file) {
+                        late.push_back(file);
+                    } else if left.contains(&file) {
+                        return Some(file);
+                    }
+                }
+                iter::from_fn(|| late.pop_front()).find(|file| left.contains(file))
+            });
+            if let Some(file) = next {
+                left.remove(&file);
+                return next;
+            }
+            self.fetcher.shown(*folder);
+            to_give.pop_front();
+        }
+        None
+    }
+
+    fn give(&self) {
+        // Starting takes so long that Windows would read the first photos itself in the meantime.
+        let mut helper = Helper::start(&self.program).ok();
+        while !self.stop.load(Relaxed) {
+            let mut to_give = self.to_give.lock().unwrap();
+            let Some(file) = self.next_to_give(&mut to_give) else {
+                let (to_give, wait) = self.for_givers.wait_timeout(to_give, REPLACE).unwrap();
+                drop(to_give);
+                if wait.timed_out() {
+                    helper = Helper::start(&self.program).ok();
+                }
+                continue;
+            };
+            drop(to_give);
+            // It may have waited here for a while.
+            let Ok(Some(entry)) = self.engine.index.by_id(file) else {
+                continue;
+            };
+            let picture = self.kept.get(file, tag(&entry));
+            let Some((path, picture)) = self.path(&entry).zip(picture) else {
+                continue;
+            };
+            if helper.is_none() {
+                helper = Helper::start(&self.program).ok();
+            }
+            if let Some(running) = &mut helper {
+                let path = format!("{}:\\{path}", self.letter);
+                let original = Original {
+                    size: entry.item.size,
+                    written: entry.item.written,
+                };
+                let (patience, stop) = (PATIENCE_TO_GIVE, &self.stop);
+                let answer = running.give(&path, original, &picture, patience, stop);
+                if matches!(answer, Answer::Lost) {
+                    helper = None;
                 }
             }
-        });
-        Ok(Self {
-            process,
-            input,
-            answers,
-        })
-    }
-
-    pub fn ask(&mut self, path: &str, patience: Duration, stop: &AtomicBool) -> Answer {
-        if writeln!(self.input, "{path}").is_err() {
-            return Answer::Lost;
-        }
-        let end = Instant::now() + patience;
-        loop {
-            match self.answers.recv_timeout(Duration::from_millis(200)) {
-                Ok(true) => return Answer::Made,
-                Ok(false) => return Answer::Impossible,
-                Err(RecvTimeoutError::Disconnected) => return Answer::Lost,
-                Err(RecvTimeoutError::Timeout) if stop.load(Relaxed) => return Answer::Stopped,
-                Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Answer::Lost,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        }
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        // It may be stuck in a codec, so asking nicely is not enough.
-        unsafe { TerminateProcess(self.process.0, 0) };
-    }
-}
-
-/// What a helper process does: reads paths, and answers each one. Ends when nobody asks anymore.
-pub fn help() {
-    unsafe {
-        // No windows when a codec crashes.
-        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-        CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32);
-    }
-    let Some(maker) = Maker::new() else { return };
-    let mut output = io::stdout();
-    for path in io::stdin().lines().map_while(Result::ok) {
-        let answer = if maker.make(&path) { "made" } else { "none" };
-        if writeln!(output, "{answer}")
-            .and_then(|()| output.flush())
-            .is_err()
-        {
-            break;
-        }
-    }
-}
-
-const LOCAL_THUMBNAIL_CACHE: GUID = GUID::from_u128(0x50EF4544_AC9F_4A8E_B21B_8A26180DB13F);
-const THUMBNAIL_CACHE: GUID = GUID::from_u128(0xF676C15D_596A_4CE2_8234_33996F445DB1);
-const SHELL_ITEM: GUID = GUID::from_u128(0x43826D1E_E718_42EE_BC55_A1E261C37BFE);
-
-/// The start of every COM interface.
-#[repr(C)]
-struct Unknown {
-    query_interface: usize,
-    add_ref: usize,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-/// `IThumbnailCache`.
-#[repr(C)]
-struct ThumbnailCache {
-    unknown: Unknown,
-    get_thumbnail: unsafe extern "system" fn(
-        this: *mut c_void,
-        item: *mut c_void,
-        size: u32,
-        flags: u32,
-        bitmap: *mut *mut c_void,
-        out_flags: *mut u32,
-        id: *mut c_void,
-    ) -> HRESULT,
-}
-
-/// An owned COM object.
-struct Object(*mut c_void);
-
-impl Object {
-    /// # Safety
-    /// `T` has to be the interface that this object was made with.
-    unsafe fn table<T>(&self) -> &T {
-        unsafe { &**self.0.cast::<*const T>() }
-    }
-}
-
-impl Drop for Object {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { (self.table::<Unknown>().release)(self.0) };
-        }
-    }
-}
-
-struct Maker(Object);
-
-impl Maker {
-    fn new() -> Option<Self> {
-        let mut cache = ptr::null_mut();
-        let result = unsafe {
-            CoCreateInstance(
-                &LOCAL_THUMBNAIL_CACHE,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &THUMBNAIL_CACHE,
-                &mut cache,
-            )
-        };
-        (result >= 0 && !cache.is_null()).then(|| Self(Object(cache)))
-    }
-
-    /// Has Windows make and keep a thumbnail, unless it already has it.
-    fn make(&self, path: &str) -> bool {
-        let mut item = Object(ptr::null_mut());
-        let mut bitmap = Object(ptr::null_mut());
-        unsafe {
-            let name = win::wide(path);
-            let found = SHCreateItemFromParsingName(
-                name.as_ptr(),
-                ptr::null_mut(),
-                &SHELL_ITEM,
-                &mut item.0,
-            );
-            found >= 0
-                && (self.0.table::<ThumbnailCache>().get_thumbnail)(
-                    self.0.0,
-                    item.0,
-                    SIZE,
-                    0,
-                    &mut bitmap.0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                ) >= 0
         }
     }
 }

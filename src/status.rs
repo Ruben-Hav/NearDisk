@@ -36,6 +36,8 @@ pub struct Status {
     pub incomplete: Vec<String>,
     /// Files that still need a thumbnail.
     pub thumbnails: u64,
+    /// Bytes of finished thumbnails on this PC.
+    pub kept: u64,
     pub total_space: u64,
     pub free_space: u64,
     /// Signing in once more would give NearDisk its own connection to the NAS.
