@@ -9,6 +9,7 @@ use crate::{
     engine::Engine,
     index::{Entry, now},
     nas::{Buffer, NasFile, Version, is_offline},
+    order::{Course, Listing},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -58,8 +59,14 @@ const EARLY_FILES: usize = 64;
 const EARLY_BYTES: u64 = 48 << 20;
 /// How much of a large file to read early at most.
 const EARLY_PART: u64 = 16 << 20;
+/// How many of the last files to look at to find out in which order a program goes.
+const RECENT: usize = 12;
+/// Files of a kind that a program passed over before it's clear that it doesn't want those.
+const PASSED: usize = 4;
 /// How many of the next files to ask about, if they are cached already.
 const CHECK_FILES: usize = 32;
+/// After how many files to do that again.
+const CHECK_AGAIN: usize = 4;
 /// How many files can be read at once to prepare thumbnails.
 pub const HELPERS: usize = 2;
 /// Files read shortly after each other belong together.
@@ -295,6 +302,10 @@ impl Kind {
         Self(crate::index::fold(extension), entry.item.size > EARLY)
     }
 
+    fn is_large(&self) -> bool {
+        self.1
+    }
+
     fn is_picture(&self) -> bool {
         PICTURES.contains(&self.0.as_str())
     }
@@ -327,19 +338,78 @@ impl Reach {
 struct Stream {
     last: Instant,
     count: usize,
-    /// The first name.
-    from: String,
+    /// The path of the folder with a backslash at the end, or nothing for the share itself.
+    prefix: String,
     /// What is being read. The rest of the folder is left alone.
     kinds: HashMap<Kind, Reach>,
-    /// How far files were read early, in both directions.
-    after: Edge,
-    before: Edge,
+    /// The last files that were opened. The newest is at the end.
+    recent: VecDeque<i64>,
+    opened: HashSet<i64>,
+    /// Files that were read early.
+    early: HashSet<i64>,
+    /// When to ask about cached files again.
+    next_checks: usize,
+    /// The kind and size of every file.
+    listing: Option<Arc<Listing<(Kind, u64)>>>,
+    course: Course,
 }
 
-#[derive(Clone, Default)]
-struct Edge {
-    name: String,
-    ended: bool,
+/// What to get before a program asks for it.
+struct Plan {
+    next: Vec<i64>,
+    /// The very next files, which may be cached already.
+    near: Vec<i64>,
+    /// Whether the program went to another part of the folder.
+    jumped: bool,
+}
+
+impl Stream {
+    fn plan(&mut self) -> Option<Plan> {
+        let listing = self.listing.clone()?;
+        let recent = &*self.recent.make_contiguous();
+        self.course = listing.course(recent, self.course)?;
+        let jumped = listing.is_elsewhere(recent, self.course);
+        // Whoever looks at pictures usually looks at all kinds of them.
+        let mut passed = HashMap::<&Kind, usize>::new();
+        for file in listing.between(recent, self.course) {
+            if let Some((kind, _)) = listing.about(*file).filter(|_| !self.opened.contains(file)) {
+                *passed.entry(kind).or_default() += 1;
+            }
+        }
+        let pictures = self.kinds.keys().any(Kind::is_picture);
+        let wanted = |kind: &Kind| {
+            let is_ignored = passed.get(kind).is_some_and(|&passed| passed > PASSED);
+            self.kinds.contains_key(kind)
+                || pictures && kind.is_picture() && !kind.is_large() && !is_ignored
+        };
+
+        let limit = (self.count * 4).min(EARLY_FILES);
+        let (mut files, mut bytes, mut next) = (0, 0, Vec::new());
+        for file in listing.onwards(recent, self.course, false) {
+            let Some((kind, size)) = listing.about(file) else {
+                continue;
+            };
+            if self.opened.contains(&file) || !wanted(kind) {
+                continue;
+            }
+            files += 1;
+            bytes += size.min(&EARLY_PART);
+            if files > limit || bytes > EARLY_BYTES {
+                break;
+            }
+            if self.early.insert(file) {
+                next.push(file);
+            }
+        }
+        let mut near = Vec::new();
+        if self.count >= self.next_checks {
+            self.next_checks = self.count + CHECK_AGAIN;
+            let onwards = listing.onwards(recent, self.course, true).skip(1);
+            let is_wanted = |file: &i64| listing.about(*file).is_some_and(|(kind, _)| wanted(kind));
+            near.extend(onwards.filter(is_wanted).take(CHECK_FILES));
+        }
+        Some(Plan { next, near, jumped })
+    }
 }
 
 enum Job {
@@ -391,6 +461,10 @@ struct State {
     checks: VecDeque<Arc<Source>>,
     asking: HashSet<Key>,
     streams: HashMap<i64, Stream>,
+    /// Folders to look ahead in.
+    plans: VecDeque<i64>,
+    /// Goes up when plans have to be forgotten.
+    forgotten: u64,
     /// When files that nobody opened yet were checked.
     early: HashMap<Key, i64>,
     last_use: Option<Instant>,
@@ -404,6 +478,7 @@ pub struct Fetcher {
     for_fillers: Condvar,
     for_openers: Condvar,
     for_checkers: Condvar,
+    for_planner: Condvar,
     /// Blocks on their way to the cache.
     keep: SyncSender<(Key, Block)>,
     kept: Mutex<Option<Receiver<(Key, Block)>>>,
@@ -425,6 +500,7 @@ impl Fetcher {
             for_fillers: Condvar::new(),
             for_openers: Condvar::new(),
             for_checkers: Condvar::new(),
+            for_planner: Condvar::new(),
             keep,
             kept: Mutex::new(Some(kept)),
             quiet: Default::default(),
@@ -445,6 +521,7 @@ impl Fetcher {
             .chain(run(FILLERS, Self::fill_blocks))
             .chain(run(OPENERS, Self::open_files))
             .chain(run(CHECKERS, Self::check_files))
+            .chain(run(1, Self::plan_ahead))
             .collect();
         if let Some(kept) = self.kept.lock().unwrap().take() {
             let fetcher = self.clone();
@@ -461,6 +538,7 @@ impl Fetcher {
         self.for_fillers.notify_all();
         self.for_openers.notify_all();
         self.for_checkers.notify_all();
+        self.for_planner.notify_all();
     }
 
     /// While a helper prepares the thumbnail of this file, reading it doesn't count as using the
@@ -538,12 +616,16 @@ impl Fetcher {
     /// Forgets plans to read this file, or anything in this folder, because it is about to be
     /// moved or deleted. A file that is open on the NAS can get in the way of that.
     pub fn let_go(&self, path: &str) {
-        let is_other = |source: &Source| {
-            let rest = source.path.get(..path.len());
-            !(rest.is_some_and(|start| start.eq_ignore_ascii_case(path))
-                && matches!(source.path.as_bytes().get(path.len()), None | Some(b'\\')))
+        let is_outside = |other: &str| {
+            let start = other.get(..path.len());
+            !(start.is_some_and(|start| start.eq_ignore_ascii_case(path))
+                && matches!(other.as_bytes().get(path.len()), None | Some(b'\\')))
         };
+        let is_other = |source: &Source| is_outside(&source.path);
         let mut state = self.state.lock().unwrap();
+        state.streams.retain(|_, stream| is_outside(&stream.prefix));
+        state.plans.clear();
+        state.forgotten += 1;
         state.files.retain(|(source, _)| is_other(source));
         state.later.retain(|(source, _)| is_other(source));
         state
@@ -848,122 +930,152 @@ impl Fetcher {
     /// Gets the next files in a folder early when a program is going through it.
     fn read_folder_ahead(&self, source: &Source) {
         let time = Instant::now();
-        let folder = source.entry.parent;
-        let name = crate::index::fold(&source.entry.item.name);
+        let (id, folder) = (source.entry.id, source.entry.parent);
         let mut state = self.state.lock().unwrap();
         let recent = state.streams.values().filter(|s| time - s.last < TOGETHER);
         // Someone who copies a folder tree goes on in the next folder in the same way.
         let before = recent.max_by_key(|s| s.count);
-        let (count, kinds) =
-            before.map_or_else(Default::default, |s| (s.count / 2, s.kinds.clone()));
+        let (count, kinds, course) = before.map_or_else(Default::default, |s| {
+            (s.count / 2, s.kinds.clone(), s.course)
+        });
         state.streams.retain(|_, s| time - s.last < TOGETHER);
         let stream = state.streams.entry(folder).or_insert_with(|| Stream {
             last: time,
             count,
-            from: name.clone(),
+            prefix: String::new(),
             kinds,
-            after: Edge::default(),
-            before: Edge::default(),
+            recent: VecDeque::new(),
+            opened: HashSet::new(),
+            early: HashSet::new(),
+            next_checks: 0,
+            listing: None,
+            course,
         });
-        if name == stream.from {
-            // It may be going through it once more.
-            stream.after = Edge::default();
-            stream.before = Edge::default();
-        }
         stream.last = time;
-        stream.count += 1;
+        if stream.recent.back() != Some(&id) {
+            stream.count += 1;
+            if let Some(place) = stream.recent.iter().position(|&other| other == id) {
+                stream.recent.remove(place);
+            } else if stream.opened.contains(&id) {
+                // It is going through the folder once more.
+                stream.next_checks = 0;
+                stream.recent.clear();
+                stream.opened.clear();
+                stream.early.clear();
+            }
+            stream.recent.push_back(id);
+            if stream.recent.len() > RECENT {
+                stream.recent.pop_front();
+            }
+        }
+        stream.opened.insert(id);
+        let name = source.path.rfind('\\').map_or(0, |at| at + 1);
+        source.path[..name].clone_into(&mut stream.prefix);
         stream.kinds.entry(Kind::of(&source.entry)).or_default();
-        if stream.count < WALK {
+        if stream.count < WALK || state.plans.contains(&folder) {
             return;
         }
-        let is_after = name >= stream.from;
-        let edge = if is_after {
-            &mut stream.after
-        } else {
-            &mut stream.before
-        };
-        if edge.name.is_empty() || (is_after && name > edge.name) || (!is_after && name < edge.name)
-        {
-            edge.name.clone_from(&name);
-        }
-        let (count, mut edge, kinds) = (stream.count, edge.clone(), stream.kinds.clone());
-        let mut files = state.files.len();
-        let blocks = state.files.iter().map(|(_, blocks)| blocks.len());
-        let mut bytes = ((blocks.sum::<usize>() + state.later.len()) * BLOCK) as u64;
+        state.plans.push_back(folder);
         drop(state);
+        self.for_planner.notify_one();
+    }
 
-        let prefix = source.path.rsplit_once('\\').map_or("", |(path, _)| path);
-        let early = |entry: Entry| {
-            let path = if prefix.is_empty() {
-                entry.item.name.clone()
-            } else {
-                format!("{prefix}\\{}", entry.item.name)
-            };
-            Source::new(entry, path, Purpose::Early)
-        };
-        let is_next = |entry: &Entry| {
-            !entry.is_dir() && entry.item.size > 0 && kinds.contains_key(&Kind::of(entry))
-        };
-
-        let limit = (count * 4).min(EARLY_FILES);
-        let mut found = Vec::new();
-        if !edge.ended && files < limit.div_ceil(2) && bytes < EARLY_BYTES / 2 {
-            let mut looked = 0;
-            let ended =
-                self.engine
-                    .index
-                    .neighbors(folder, &edge.name.clone(), is_after, |entry| {
-                        if files >= limit || bytes >= EARLY_BYTES || looked >= 256 {
-                            return false;
-                        }
-                        looked += 1;
-                        edge.name = crate::index::fold(&entry.item.name);
-                        if is_next(&entry) {
-                            let reach = kinds[&Kind::of(&entry)].expect(entry.id);
-                            let source = early(entry);
-                            let blocks = source.first_parts(reach.unwrap_or(0.0));
-                            files += 1;
-                            bytes += (blocks.len() * BLOCK) as u64;
-                            found.push((source, blocks));
-                        }
-                        true
-                    });
-            edge.ended = ended.unwrap_or(true);
-        }
-        // Checks are only good for a short time, so these stay closer to where the program is.
-        let mut cached = Vec::new();
-        if count % 4 == WALK {
-            let _ = self
-                .engine
-                .index
-                .neighbors(folder, &name, is_after, |entry| {
-                    if is_next(&entry) {
-                        cached.push(early(entry));
-                    }
-                    cached.len() < CHECK_FILES
-                });
-            cached.retain(|source| self.has(source.key(0)));
-        }
-
+    /// Looks for the files that are probably next. Programs don't have to wait for this.
+    fn plan_ahead(&self) {
         let mut state = self.state.lock().unwrap();
-        if let Some(stream) = state.streams.get_mut(&folder) {
-            if is_after {
-                stream.after = edge;
-            } else {
-                stream.before = edge;
+        while !self.stop.load(Relaxed) {
+            let Some(folder) = state.plans.pop_front() else {
+                state = self.for_planner.wait(state).unwrap();
+                continue;
+            };
+            let Some(stream) = state.streams.get(&folder) else {
+                continue;
+            };
+            let newest = stream.recent.back().copied().unwrap_or_default();
+            let known = stream.listing.clone();
+            if known.is_none_or(|listing| listing.about(newest).is_none()) {
+                drop(state);
+                let mut files = Vec::new();
+                let _ = self.engine.index.children(folder, None, |entry| {
+                    if !entry.is_dir() && entry.item.size > 0 {
+                        files.push(entry);
+                    }
+                    true
+                });
+                let listing = Arc::new(Listing::new(&files, |entry| {
+                    (Kind::of(entry), entry.item.size)
+                }));
+                state = self.state.lock().unwrap();
+                if let Some(stream) = state.streams.get_mut(&folder) {
+                    stream.listing = Some(listing);
+                }
             }
-        }
-        state.files.extend(found);
-        for source in cached {
-            let key = source.key(0);
-            let recent = state.early.get(&key);
-            if recent.is_none_or(|time| now() - time > self.trust / 3) && state.asking.insert(key) {
-                state.checks.push_back(source);
+            let Some(stream) = state.streams.get_mut(&folder) else {
+                continue;
+            };
+            let Some(Plan { next, near, jumped }) = stream.plan() else {
+                continue;
+            };
+            let (prefix, kinds) = (stream.prefix.clone(), stream.kinds.clone());
+            let forgotten = state.forgotten;
+            if jumped {
+                // What was planned for the place before can wait.
+                let State { files, streams, .. } = &mut *state;
+                let early = streams.get_mut(&folder).map(|stream| &mut stream.early);
+                if let Some(early) = early {
+                    files.retain(|(source, _)| {
+                        let stays = source.entry.parent != folder;
+                        stays || !early.remove(&source.entry.id)
+                    });
+                }
             }
+            drop(state);
+
+            // These can have changed since the folder was listed.
+            let current = |id: i64| {
+                let entry = self.engine.index.by_id(id).ok().flatten()?;
+                (entry.parent == folder && !entry.is_dir() && entry.item.size > 0).then(|| {
+                    let path = format!("{prefix}{}", entry.item.name);
+                    Source::new(entry, path, Purpose::Early)
+                })
+            };
+            let next: Vec<_> = next
+                .into_iter()
+                .filter_map(|id| {
+                    let source = current(id)?;
+                    let reach = kinds.get(&Kind::of(&source.entry));
+                    let reach = reach.and_then(|reach| reach.expect(id));
+                    let blocks = source.first_parts(reach.unwrap_or(0.0));
+                    Some((source, blocks))
+                })
+                .collect();
+            // Checks are only good for a short time, so these stay closer to where the program is.
+            let cached = near.into_iter().filter_map(current);
+            let cached: Vec<_> = cached.filter(|source| self.has(source.key(0))).collect();
+
+            state = self.state.lock().unwrap();
+            if state.forgotten != forgotten {
+                // Something is about to happen to one of these. Look again with the next read.
+                if let Some(stream) = state.streams.get_mut(&folder) {
+                    for (source, _) in &next {
+                        stream.early.remove(&source.entry.id);
+                    }
+                }
+                continue;
+            }
+            state.files.extend(next);
+            for source in cached {
+                let key = source.key(0);
+                let recent = state.early.get(&key);
+                if recent.is_none_or(|time| now() - time > self.trust / 3)
+                    && state.asking.insert(key)
+                {
+                    state.checks.push_back(source);
+                }
+            }
+            self.for_openers.notify_all();
+            self.for_checkers.notify_all();
         }
-        drop(state);
-        self.for_openers.notify_all();
-        self.for_checkers.notify_all();
     }
 
     /// Returns a block from memory, or gets it. Waits if another thread is already doing that.
@@ -1223,6 +1335,9 @@ impl Fetcher {
                 continue;
             }
             let mut state = self.state.lock().unwrap();
+            state
+                .streams
+                .retain(|_, stream| stream.last.elapsed() < TOGETHER);
             if state.last_use.is_some_and(|t| t.elapsed() > forget_after) {
                 state.forget(0);
                 state.memory.shrink_to_fit();
@@ -1671,6 +1786,76 @@ mod tests {
         for (i, name) in names.iter().enumerate().rev() {
             assert!(fixture.read(name, 0, 3000) == contents(i as u64, 3000));
         }
+        fixture.finish();
+    }
+
+    #[test]
+    fn follows_pictures_by_date_and_goes_along_to_another_place() {
+        let ends = ["jpg", "png", "txt"];
+        let name = |i: usize| format!("photos\\{i}.{}", ends[i % 3]);
+        let names: Vec<String> = (0..600).map(name).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), 3000)).collect();
+        let fixture = Fixture::new("dates", TRUST, &files);
+        // The dates go through the names in steps of 7.
+        let at = |date: usize| &names[date * 343 % 600];
+        for date in 0..600 {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(fixture.share(at(date)));
+            let time = Duration::from_secs(1_700_000_000 + date as u64);
+            let time = std::time::UNIX_EPOCH + time;
+            file.unwrap().set_modified(time).unwrap();
+        }
+        let pictures: Vec<usize> = (0..600)
+            .filter(|&date| !at(date).ends_with("txt"))
+            .collect();
+        let jpgs = |date: &&usize| at(**date).ends_with("jpg");
+        for date in pictures[300..].iter().filter(jpgs).take(4) {
+            fixture.read(at(*date), 0, 3000);
+        }
+        let last = *pictures[300..].iter().filter(jpgs).nth(3).unwrap();
+        let after = |date: usize, count: usize| {
+            let next = pictures.iter().filter(move |&&next| next > date);
+            next.take(count).all(|&next| fixture.has(at(next), 0))
+        };
+        fixture.wait_until("the next dates, also of another kind", || after(last, 10));
+        let texts = (0..600).filter(|&date| at(date).ends_with("txt"));
+        assert!(texts.clone().all(|date| !fixture.has(at(date), 0)));
+
+        assert!(!after(20, 1));
+        for &date in pictures.iter().filter(|&&date| date > 20).take(3) {
+            fixture.read(at(date), 0, 3000);
+        }
+        fixture.wait_until("what comes after that", || after(40, 10));
+        let before = pictures.iter().filter(|&&date| date < 20);
+        assert!(before.clone().all(|&date| !fixture.has(at(date), 0)));
+        for (i, name) in names.iter().enumerate() {
+            assert!(fixture.read(name, 0, 3000) == contents(i as u64, 3000));
+        }
+        fixture.finish();
+    }
+
+    #[test]
+    fn does_not_look_ahead_at_a_file_that_is_about_to_go() {
+        let names: Vec<String> = (10..30).map(|i| format!("photos\\{i}.jpg")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), 3000)).collect();
+        let mut fixture = Fixture::new("letting-go", TRUST, &files);
+        // Without the threads, everything stays planned.
+        fixture.fetcher.stop();
+        join(
+            std::mem::take(&mut fixture.threads),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        for name in &names[..3] {
+            fixture.read(name, 0, 3000);
+        }
+        let plans = |fixture: &Fixture| fixture.fetcher.state.lock().unwrap().plans.len();
+        assert_eq!(plans(&fixture), 1);
+        fixture.fetcher.let_go(&names[3]);
+        assert_eq!(plans(&fixture), 0);
+        fixture.read(&names[4], 0, 3000);
+        assert_eq!(plans(&fixture), 1);
         fixture.finish();
     }
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Thumbnails of new pictures show up faster. NearDisk now gets the next pictures early in the order that you look at them, such as by date, and all kinds of pictures together. Before, it only went by name and by one kind at a time.
+
 ## 0.8.0
 
 - Renaming a file is up to 7 times faster, and deleting one takes up to a third less time. NearDisk now asks the NAS for all the steps at once, over a connection of its own. Windows signs in for it, so there is nothing to set up, and if it doesn't work, everything goes through Windows like before. You can turn it off in the window.

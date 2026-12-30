@@ -9,6 +9,7 @@ pub mod fetch;
 pub mod index;
 pub mod names;
 pub mod nas;
+pub mod order;
 pub mod signin;
 pub mod status;
 pub mod thumbs;
