@@ -380,6 +380,10 @@ impl Windows {
     }
 
     /// The first question takes Windows much longer than the next ones.
+    ///
+    /// It also has to be about a file on a normal drive. Some versions of Windows keep thumbnails
+    /// of this drive under another name in a program that never looked at one, and Explorer
+    /// always did.
     fn get_ready(&self) {
         let program = std::env::current_exe().unwrap_or_default();
         if let Some(item) = Self::item(&program.to_string_lossy()) {

@@ -20,7 +20,7 @@ function Tree([string]$root) {
 }
 
 # Asks Windows for a thumbnail, but only if it already made one.
-Add-Type @'
+$thumbnails = @'
 using System; using System.Runtime.InteropServices;
 [ComImport, Guid("F676C15D-596A-4CE2-8234-33996F445DB1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IThumbnailCache {
@@ -119,7 +119,15 @@ Check 'another program can share the icon' { [Tray]::SendCard('{"title":"Backup"
 Check 'Windows Search can identify it' { (Get-CimInstance Win32_Volume -Filter "DriveLetter='N:'").DeviceID -like '\\?\Volume{*' }
 Check 'the contents are identical' { (Tree N:\) -eq (Tree "$source") }
 Check 'files are kept on this PC' { (Get-Content "$data\NearDiskCache\status.json" | ConvertFrom-Json).cached -gt 20MB }
-Check 'Windows has a thumbnail that nobody asked for' { [Thumbnails]::Kept('N:\picture.png') } 60
+# Some versions of Windows look for thumbnails of this drive under another name, unless the program
+# looked at a normal drive first. Explorer always did, so this does the same in a new process.
+Check 'Windows has a thumbnail that nobody asked for' {
+    Start-Job -ArgumentList $thumbnails {
+        Add-Type $args[0]
+        [Thumbnails]::Kept("$env:windir\explorer.exe") | Out-Null
+        [Thumbnails]::Kept('N:\picture.png')
+    } | Receive-Job -Wait -AutoRemoveJob
+} 60
 $file = Get-ChildItem $source -Recurse -File -Filter *.bin | Select-Object -Last 1
 $copy = 'N:' + $file.FullName.Substring("$source".Length)
 $date = $file.LastWriteTimeUtc
