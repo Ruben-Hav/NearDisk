@@ -51,7 +51,10 @@ const ASK_AFTER: Duration = Duration::from_millis(30);
 const ASK_AGAIN_AFTER: Duration = Duration::from_millis(300);
 const ASK_AT_LEAST_EVERY: Duration = Duration::from_secs(3);
 /// The NAS also reports what programs on this PC did, and the index knows about that already (ms).
+/// But another device can have changed the same file, so the NAS is still asked after this time.
 const OWN_LASTS: i64 = 2000;
+/// How many of those can wait. While many files are copied, the listing has to do for the rest.
+const MAX_OWN_ASKS: usize = 64;
 const MAX_NOTES: usize = 10_000;
 /// How long to remember which files programs on this PC changed (ms).
 const REMEMBER: i64 = 10_000;
@@ -84,6 +87,8 @@ struct Ask {
     wait: Duration,
     /// What the last answer was.
     seen: Option<Version>,
+    /// Whether a program on this PC just wrote to the file.
+    own: bool,
 }
 
 #[derive(Default)]
@@ -104,6 +109,11 @@ struct Queue {
 }
 
 impl Queue {
+    /// How many files the NAS will be asked about.
+    fn asks(&self, own: bool) -> usize {
+        self.asks.values().filter(|ask| ask.own == own).count()
+    }
+
     fn ready(&self, visit: bool, time: Instant) -> impl Iterator<Item = (&i64, &Soon)> {
         self.soon.iter().filter(move |(id, soon)| {
             soon.visit == visit && soon.due <= time && !self.busy.contains(id)
@@ -191,6 +201,8 @@ enum Answer {
     Unsure,
     /// There was nothing to ask.
     Known,
+    /// A program on this PC just wrote this version, so ask again after this time.
+    Own(Version, Duration),
 }
 
 enum Job {
@@ -617,11 +629,12 @@ impl Engine {
         }
         let file = (folder, name.to_string());
         let mut queue = self.queue.lock().unwrap();
-        if queue.asks.len() < MAX_ASKS && !queue.asks.contains_key(&file) {
+        if queue.asks(false) < MAX_ASKS && !queue.asks.contains_key(&file) {
             let ask = Ask {
                 due: Instant::now() + ASK_AFTER,
                 wait: ASK_AGAIN_AFTER,
                 seen: None,
+                own: false,
             };
             queue.asks.insert(file, ask);
             drop(queue);
@@ -631,19 +644,33 @@ impl Engine {
 
     fn ask_now(&self, file: File, ask: Ask) {
         // If this fails, the listing that follows has the answer.
-        let again = match self.ask(file.0, &file.1) {
-            Ok(Answer::Is(version)) if ask.seen != Some(version) => Some(Some(version)),
-            Ok(Answer::Unsure) => Some(ask.seen),
-            _ => None,
-        };
+        let answer = self.ask(file.0, &file.1);
         let mut queue = self.queue.lock().unwrap();
         queue.asking.remove(&file);
+        let again = match answer {
+            Ok(Answer::Is(version)) if ask.seen != Some(version) => Some(Some(version)),
+            Ok(Answer::Unsure) => Some(ask.seen),
+            Ok(Answer::Own(version, wait)) => {
+                if queue.asks(true) < MAX_OWN_ASKS {
+                    let ask = Ask {
+                        due: Instant::now() + wait,
+                        wait: ASK_AGAIN_AFTER,
+                        seen: Some(version),
+                        own: true,
+                    };
+                    queue.asks.insert(file.clone(), ask);
+                }
+                None
+            }
+            _ => None,
+        };
         if let Some(seen) = again {
             // Even if it was reported again in the meantime, once in a while is enough.
             let ask = Ask {
                 due: Instant::now() + ask.wait,
                 wait: (ask.wait * 2).min(ASK_AT_LEAST_EVERY),
                 seen,
+                own: false,
             };
             queue.asks.insert(file, ask);
         }
@@ -655,9 +682,17 @@ impl Engine {
     fn ask(&self, folder: i64, name: &str) -> io::Result<Answer> {
         self.reachable()?;
         let known = self.index.child(folder, name).map_err(other)?;
-        let recently = now() - OWN_LASTS;
-        if known.is_some_and(|known| known.is_dir() || self.wrote_since(known.id, recently)) {
-            return Ok(Answer::Known);
+        if let Some(known) = known {
+            if known.is_dir() {
+                return Ok(Answer::Known);
+            }
+            let written = self.written.lock().unwrap().get(&known.id).copied();
+            let left = written.map_or(0, |written| written + OWN_LASTS - now());
+            if left > 0 {
+                // Not longer than that, even if the clock was changed.
+                let wait = Duration::from_millis(left.min(OWN_LASTS) as u64);
+                return Ok(Answer::Own(known.item.version(), wait));
+            }
         }
         let Some(path) = self.index.path_of(folder).map_err(other)? else {
             return Ok(Answer::Known);
@@ -1123,7 +1158,7 @@ mod tests {
         assert!(matches!(ask(), Answer::Unsure));
         drop(changing);
         engine.wrote(first.id);
-        assert!(matches!(ask(), Answer::Known));
+        assert!(matches!(ask(), Answer::Own(..)));
         assert_eq!(known().unwrap().item.size, 11);
         engine.written.lock().unwrap().clear();
         // Removed files and new folders are left to the listing.
@@ -1133,6 +1168,67 @@ mod tests {
         fs::create_dir(path.with_file_name("folder")).unwrap();
         let _ = engine.ask(folder, "folder");
         assert!(engine.index.child(folder, "folder").unwrap().is_none());
+        fixture.finish();
+    }
+
+    #[test]
+    fn a_change_elsewhere_right_after_writing_is_not_missed() {
+        let fixture = Fixture::new("own");
+        let engine = &fixture.engine;
+        let folder = engine.find("a").unwrap().id;
+        let path = fixture.folder.join(r"share\a\new.txt");
+        fs::write(&path, "from here").unwrap();
+        engine.read_folder(folder).unwrap();
+        let known = || engine.index.child(folder, "new.txt").unwrap().unwrap();
+        let next = || {
+            // While it waits, there can be folders to index.
+            while let Some(job) = engine.next_job(CHECKERS) {
+                if let Job::Ask(file, ask) = job {
+                    return engine.ask_now(file, ask);
+                }
+            }
+        };
+        let left = || engine.queue.lock().unwrap().asks.len();
+        let report = || {
+            engine.changed_on_nas(r"a\new.txt");
+            // This is about the question alone, so without the listing.
+            engine.queue.lock().unwrap().soon.clear();
+        };
+
+        // One question is enough if nobody else did anything.
+        engine.wrote(known().id);
+        report();
+        next();
+        assert_eq!(left(), 1);
+        next();
+        assert_eq!(left(), 0);
+
+        let start = Instant::now();
+        engine.wrote(known().id);
+        report();
+        next();
+        fs::write(&path, "from another device").unwrap();
+        report();
+        assert_eq!((left(), known().item.size), (1, 9));
+        next();
+        assert_eq!(known().item.size, 19);
+        assert!(start.elapsed() < Duration::from_millis(OWN_LASTS as u64 + 1000));
+
+        // However many of those there are, a change elsewhere gets its turn.
+        let mut queue = engine.queue.lock().unwrap();
+        queue.asks.clear();
+        for number in 0..MAX_OWN_ASKS {
+            let ask = Ask {
+                due: Instant::now(),
+                wait: ASK_AGAIN_AFTER,
+                seen: None,
+                own: true,
+            };
+            queue.asks.insert((folder, number.to_string()), ask);
+        }
+        drop(queue);
+        engine.queue_ask(folder, "other.txt");
+        assert_eq!(left(), MAX_OWN_ASKS + 1);
         fixture.finish();
     }
 
