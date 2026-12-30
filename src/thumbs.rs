@@ -35,6 +35,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const PATIENCE_TO_GIVE: Duration = Duration::from_secs(5);
 /// Look for new files this often.
 const AGAIN: Duration = Duration::from_secs(300);
+/// Sooner when the last ones are still being made, because that can fail.
+const AGAIN_SOON: Duration = Duration::from_secs(5);
 /// Forget files that are gone this often.
 const CLEAN: Duration = Duration::from_secs(24 * 3600);
 const BATCH: usize = 500;
@@ -63,6 +65,8 @@ struct Queue {
     files: VecDeque<i64>,
     refill: Option<Instant>,
     cleaned: Option<Instant>,
+    /// What each thread is working on.
+    busy: [Option<i64>; HELPERS],
 }
 
 /// The files in a folder whose thumbnail Windows may have lost.
@@ -169,7 +173,7 @@ impl Thumbnails {
             let may_work = self.engine.online()
                 && self.fetcher.unused_for() >= UNUSED
                 && self.to_give.lock().unwrap().is_empty();
-            let Some(entry) = may_work.then(|| self.next()).flatten() else {
+            let Some(entry) = may_work.then(|| self.next(number)).flatten() else {
                 helper = None;
                 thread::sleep(Duration::from_millis(500));
                 continue;
@@ -221,14 +225,17 @@ impl Thumbnails {
     }
 
     /// The next file without a thumbnail. The newest ones come first.
-    fn next(&self) -> Option<Entry> {
+    fn next(&self, number: usize) -> Option<Entry> {
         let mut queue = self.queue.lock().unwrap();
+        queue.busy[number] = None;
         if queue.files.is_empty() && queue.refill.is_none_or(|at| at <= Instant::now()) {
             let has_room = space(&self.folder).is_ok_and(|(_, free)| free > KEEP_FREE);
             let done = self.kept.done().ok().filter(|_| has_room);
             let found = done.and_then(|done| {
                 let is_wanted = |entry: &Entry| {
-                    has_thumbnail(entry) && done.get(&entry.id) != Some(&tag(entry))
+                    has_thumbnail(entry)
+                        && done.get(&entry.id) != Some(&tag(entry))
+                        && !queue.busy.contains(&Some(entry.id))
                 };
                 self.engine.index.files(is_wanted).ok()
             });
@@ -237,12 +244,15 @@ impl Thumbnails {
             }
             let mut found = found.unwrap_or_default();
             found.sort_unstable_by(|a, b| b.cmp(a));
-            self.left.store(found.len() as u64, Relaxed);
-            queue.refill = found.is_empty().then(|| Instant::now() + AGAIN);
+            let busy = queue.busy.iter().flatten().count();
+            self.left.store((found.len() + busy) as u64, Relaxed);
+            let again = if busy == 0 { AGAIN } else { AGAIN_SOON };
+            queue.refill = found.is_empty().then(|| Instant::now() + again);
             queue.files = found.iter().take(BATCH).map(|(_, id)| *id).collect();
         }
         while let Some(id) = queue.files.pop_front() {
             if let Ok(Some(entry)) = self.engine.index.by_id(id) {
+                queue.busy[number] = Some(id);
                 return Some(entry);
             }
         }
@@ -382,5 +392,56 @@ impl Thumbnails {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{index::Index, nas::Nas};
+    use std::fs;
+
+    #[test]
+    fn a_picture_is_made_by_one_helper_at_a_time() {
+        let folder = std::env::temp_dir().join(format!("neardisk-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("share")).unwrap();
+        fs::write(folder.join(r"share\photo.jpg"), "photo").unwrap();
+        fs::write(folder.join(r"share\text.txt"), "text").unwrap();
+        let share = folder.join("share").to_str().unwrap().to_string();
+        let index = Index::open(&folder.join("index.db"), &share).unwrap();
+        let engine = Engine::new(index, Nas::new(&share));
+        let photo = engine.find("photo.jpg").unwrap();
+        let thumbnails = Thumbnails {
+            fetcher: Fetcher::new(engine.clone(), None),
+            kept: Kept::open(&folder, 1).unwrap(),
+            engine,
+            folder: folder.clone(),
+            letter: 'N',
+            program: PathBuf::new(),
+            queue: Mutex::default(),
+            left: AtomicU64::new(0),
+            to_give: Mutex::default(),
+            for_givers: Condvar::new(),
+            stop: AtomicBool::new(false),
+        };
+        let next = |number| thumbnails.next(number).map(|entry| entry.id);
+        let look_again = || thumbnails.queue.lock().unwrap().refill = None;
+        assert_eq!(next(0), Some(photo.id));
+        assert_eq!(next(1), None);
+        assert_eq!(thumbnails.left(), 1);
+        // The first one gave up on it, for example because the NAS was gone.
+        look_again();
+        assert_eq!(next(1), None);
+        assert_eq!(next(0), None);
+        look_again();
+        assert_eq!(next(0), Some(photo.id));
+        thumbnails.kept.put(photo.id, tag(&photo), 1, None).unwrap();
+        look_again();
+        assert_eq!(next(0), None);
+        assert_eq!(next(1), None);
+        assert_eq!(thumbnails.left(), 0);
+        drop(thumbnails);
+        fs::remove_dir_all(folder).unwrap();
     }
 }
